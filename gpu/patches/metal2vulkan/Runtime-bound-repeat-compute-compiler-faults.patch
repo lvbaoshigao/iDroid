@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Sat, 26 Dec 2026 23:46:44 +0000
+Subject: [PATCH] Runtime: bound repeat compute compiler faults
+
+A trapped signal was indistinguishable from a returned Vulkan error.
+A dispatch could re-enter the same failing compiler for every frame,
+losing work and filling the log. Try the same module once without the
+pipeline cache and with DISABLE_OPTIMIZATION after a signal. Leave
+ordinary VkResult errors and stage-helper compiles alone.
+
+If the retry also faults, publish the refusal under the pending lock
+before waking waiters. Keep up to 64 such specializations per kernel
+in memory, independent of the live pipeline list. Each attempted call
+keeps its own feedback and timing. Count a recovered pipeline once.
+Bump RUNTIME_VERSION to 2718.
+
+Tested using injected results for success, errors and trapped signals.
+Ten thousand attempts at one twice-faulted variant made two driver calls.
+The 17 focused creation and cache tests passed. The runtime suite still
+reports the existing one_path findings in device.rs and render.rs.
+Both compilation modes ran the arithmetic cases on lavapipe. Recovery
+on the Android driver still needs a device run.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   9 +-
+ crates/metal2vulkan-runtime/src/pipeline.rs   | 154 +++++++++++++++---
+ .../src/tests/compute_faults.rs               | 111 +++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 4 files changed, 249 insertions(+), 27 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/compute_faults.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 87bda7da2f0eed9528a864a737990e26849c8345..38f4e076adf595c18afbdb7929300728528c11e2 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -6417,8 +6417,13 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   with no threads, a kernel that writes no memory), and reports no error: the dispatch reports
+   its own. The one error it reports is a make refused for the stage bound (`Error::StageUnfilled`,
+   or `Gap::StageSize`; Kernels past the stage bound, below), which the dispatch reports too until
+-  the consumer's helper fills the entry. What the dispatch checks of the encoder's bindings is not checked. A make that failed
+-  is made again by the next call or dispatch that needs it. What a dispatch records is the same
++  the consumer's helper fills the entry. What the dispatch checks of the encoder's bindings is not checked.
++  A returned Vulkan error remains retryable. On Android a signal trapped during an ordinary
++  compute pipeline create gets one retry without the cache and with `DISABLE_OPTIMIZATION`.
++  If both calls fault, the kernel remembers the variant and answers `VK_ERROR_UNKNOWN` to its
++  dispatches without entering the driver again. It holds the last 64 such refusals in memory,
++  separately from successful pipelines. Kernels past the stage bound keep their helper path.
++  What a dispatch records is the same
+   whether or not its pipeline was made ahead. `Metrics::made_ahead_variants` counts what the
+   calls made, with their time in `made_ahead_variant_nanos`.
+ - `ComputePipelineState::dispatch_variant`, beside it with the same arguments, has no Metal
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 6714112110fda6beb4639ccf56f4b573e3890133..1137c10bc0bcc85cb68873beb43fb0f155bdddd1 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -617,6 +617,9 @@ struct More {
+     made: Vec<Arc<Listed>>,
+     /// The variants a thread is making now.
+     pending: Vec<Making>,
++    /// Variants whose normal and unoptimized driver calls both faulted. Bounded separately
++    /// from live pipelines, held only for this kernel, and never persisted to disk.
++    faults: Vec<DispatchVariant>,
+ }
+ 
+ /// A variant a thread is making now, and the first-use waits that wait for it
+@@ -709,6 +712,34 @@ impl crate::kept::Handle for Arc<Listed> {
+ }
+ 
+ impl More {
++    /// Called under the pending list's lock, before giving the variant to a compiler thread.
++    fn begin(&mut self, variant: DispatchVariant, wait: Option<u64>) -> Result<(), Error> {
++        if self.faults.iter().any(|v| v.key() == variant.key()) {
++            return Err(Error::Vulkan {
++                call: COMPUTE_CREATE,
++                result: vk::Result::ERROR_UNKNOWN,
++            });
++        }
++        self.pending.push(Making {
++            variant,
++            waits: u32::from(wait.is_some()),
++            first_wait: wait.unwrap_or(0),
++        });
++        Ok(())
++    }
++
++    /// Publish a refusal under the same lock as removing the make, before waking waiters.
++    fn finish(&mut self, variant: DispatchVariant, faulted: bool) -> Option<Making> {
++        let at = self.pending(variant.key())?;
++        if faulted {
++            if self.faults.len() == VARIANT_CELLS + LISTED_VARIANTS {
++                self.faults.remove(0);
++            }
++            self.faults.push(variant);
++        }
++        Some(self.pending.swap_remove(at))
++    }
++
+     fn pending(&self, key: Key<'_>) -> Option<usize> {
+         (self.pending.iter()).position(|making| making.variant.key() == key)
+     }
+@@ -833,14 +864,14 @@ struct Pending<'a, H: FnMut(&Arc<Listed>)> {
+     start: VariantStart,
+     began: u64,
+     made: Option<(Variant, Twins)>,
++    faulted: bool,
+     hold: &'a mut H,
+ }
+ 
+ impl<H: FnMut(&Arc<Listed>)> Drop for Pending<'_, H> {
+     fn drop(&mut self) {
+         let mut more = lock(&self.variants.more);
+-        let at = more.pending(self.variant.key());
+-        let making = at.map(|at| more.pending.swap_remove(at));
++        let making = more.finish(self.variant, self.faulted);
+         let made = self.made.is_some();
+         if let Some((variant, pipeline)) = self.made.take() {
+             if let Some(listed) = self.variants.keep(self.core, &mut more, variant, pipeline) {
+@@ -2019,15 +2050,77 @@ pub(crate) fn created_through_cache(
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
+     let cache = creation.handle();
+-    // Guard the driver call alone. Keep Vulkan's creation feedback and count failed calls too.
++    guarded_creation(core, call, |feedback| create(cache, feedback))
++        .map_err(|failure| failure.error(call))
++}
++
++const COMPUTE_CREATE: &str = "vkCreateComputePipelines";
++
++/// Keep a trapped driver fault distinct from an ordinary VkResult, even ERROR_UNKNOWN.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum CreateFailure {
++    Fault,
++    Returned(vk::Result),
++}
++
++impl CreateFailure {
++    fn error(self, call: &'static str) -> Error {
++        let result = match self {
++            Self::Fault => vk::Result::ERROR_UNKNOWN,
++            Self::Returned(result) => result,
++        };
++        Error::Vulkan { call, result }
++    }
++}
++
++/// Guard only the driver call. Each attempt has its own timing and feedback storage.
++fn guarded_creation(
++    core: &Core,
++    call: &'static str,
++    create: impl FnOnce(&mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
++) -> Result<vk::Pipeline, CreateFailure> {
++    let mut faulted = false;
+     let made = timed_creation(core, |feedback| {
+-        crate::driver_guard::guarded(|| create(cache, feedback)).unwrap_or_else(|signal| {
++        crate::driver_guard::guarded(|| create(feedback)).unwrap_or_else(|signal| {
+             eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
++            faulted = true;
+             Err((Vec::new(), vk::Result::ERROR_UNKNOWN))
+         })
+     });
+-    drop(creation);
+-    Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
++    match made {
++        Ok(pipelines) => Ok(pipelines[0]),
++        Err(_) if faulted => Err(CreateFailure::Fault),
++        Err((_, result)) => Err(CreateFailure::Returned(result)),
++    }
++}
++
++/// Give a compiler fault one other route, bypassing both the cache and optimization.
++/// Never change the shader, its layout, its workgroup or its required features.
++fn compute_creation(
++    cache: vk::PipelineCache,
++    faulted: &mut bool,
++    mut create: impl FnMut(
++        vk::PipelineCache,
++        vk::PipelineCreateFlags,
++    ) -> Result<vk::Pipeline, CreateFailure>,
++) -> Result<vk::Pipeline, CreateFailure> {
++    let first = create(cache, vk::PipelineCreateFlags::empty());
++    if first != Err(CreateFailure::Fault) {
++        return first;
++    }
++    let retry = create(
++        vk::PipelineCache::null(),
++        vk::PipelineCreateFlags::DISABLE_OPTIMIZATION,
++    );
++    match retry {
++        Ok(_) => eprintln!("metal2vulkan: compute pipeline recovered without optimization"),
++        Err(CreateFailure::Fault) => {
++            *faulted = true;
++            eprintln!("metal2vulkan: compute variant held after two driver faults");
++        }
++        Err(CreateFailure::Returned(_)) => {}
++    }
++    retry
+ }
+ 
+ /// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, its
+@@ -2735,9 +2828,9 @@ impl ComputePipelineState {
+     /// Err: [`Error::Vulkan`] where the driver's create failed, which Metal would have answered
+     /// at the creation (Vulkan lets it fail for exhausted host or device memory, or with
+     /// `VK_ERROR_UNKNOWN` or `VK_ERROR_VALIDATION_FAILED`), counted in
+-    /// [`Metrics::failed_finishes`](crate::Metrics::failed_finishes): the pipeline is not kept,
+-    /// the first dispatch that needs it makes it again, and that dispatch answers the driver's
+-    /// error where that make fails too.
++    /// [`Metrics::failed_finishes`](crate::Metrics::failed_finishes). A dispatch retries a
++    /// returned error. Two trapped driver faults on the same variant leave a bounded in-memory
++    /// refusal shared by dispatches and ahead calls.
+     pub fn finish_pipeline(&self) -> Result<(), Error> {
+         let compiled = &self.inner.compiled;
+         compiled.finish()?;
+@@ -2789,7 +2882,7 @@ impl ComputePipelineState {
+     /// records nothing (a grid with no threads, a kernel that writes no memory), and it reports
+     /// no other error than a kernel's past the stage bound: every other is the dispatch's own.
+     /// What the dispatch checks of the encoder's bindings is not checked here. A make that failed
+-    /// is made again by the next call or dispatch that needs it.
++    /// is retried unless this variant is held as faulted (see [`Self::finish_pipeline`]).
+     ///
+     /// Counted as [`Metrics::made_ahead_variants`](crate::Metrics::made_ahead_variants).
+     ///
+@@ -3507,7 +3600,7 @@ impl Kernel {
+     /// it, a first-use wait at `site` ([`Compiled::first_use`]), so what is recorded never
+     /// depends on when a compile finishes. Where another thread is making it, the call waits for
+     /// that make, also a first-use wait counted in that make's [`VariantMake::waits`], and makes
+-    /// it itself where that one failed. One of the kernel's first [`VARIANT_CELLS`] variants is
++    /// it itself after a retryable failure. One of the kernel's first [`VARIANT_CELLS`] variants is
+     /// found with no lock and no hold; one past them `hold` takes for the dispatch's command
+     /// buffer, under the kernel's lock. With it the variant's words twin, made in the same make.
+     pub(crate) fn pipeline(
+@@ -3602,11 +3695,7 @@ impl Kernel {
+         wait: Option<u64>,
+         hold: &mut impl FnMut(&Arc<Listed>),
+     ) -> Result<Twins, Error> {
+-        more.pending.push(Making {
+-            variant,
+-            waits: u32::from(wait.is_some()),
+-            first_wait: wait.unwrap_or(0),
+-        });
++        more.begin(variant, wait)?;
+         drop(more);
+         let mut pending = Pending {
+             variants: &self.variants,
+@@ -3615,6 +3704,7 @@ impl Kernel {
+             start,
+             began: host_time(),
+             made: None,
++            faulted: false,
+             hold,
+         };
+         let (size, lengths, tiles) = variant.key();
+@@ -3623,13 +3713,13 @@ impl Kernel {
+             lengths: *lengths,
+             tiles,
+         };
+-        let plain = self.make(core, &made, false)?;
++        let plain = self.make(core, &made, false, &mut pending.faulted)?;
+         // The words twin, in the same make: a dispatch that binds a texture buffer held as words
+         // makes no pipeline its plain twin would not.
+         let words = match self.interface.words {
+             Some(_) => {
+                 let began = host_time();
+-                match self.make(core, &made, true) {
++                match self.make(core, &made, true, &mut pending.faulted) {
+                     Ok(words) => {
+                         core.counters
+                             .word_pipeline(host_time().saturating_sub(began));
+@@ -3719,7 +3809,13 @@ impl Kernel {
+     }
+ 
+     /// The `VkPipeline` of `variant`, its words twin's where `words`.
+-    fn make(&self, core: &Core, variant: &Variant, words: bool) -> Result<vk::Pipeline, Error> {
++    fn make(
++        &self,
++        core: &Core,
++        variant: &Variant,
++        words: bool,
++        faulted: &mut bool,
++    ) -> Result<vk::Pipeline, Error> {
+         let (ids, data) = self.specialization(variant, words);
+         let stage = self.create(&ids, &data);
+         let words = stage.specialize(self.code.words())?;
+@@ -3767,14 +3863,20 @@ impl Kernel {
+                 // fixed, for the features device creation enabled.
+                 let module = unsafe { core.device.create_shader_module(&info, None) }
+                     .map_err(Error::vulkan("vkCreateShaderModule"))?;
+-                let made =
+-                    made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
+-                        create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
+-                    });
++                let creation = cache::creation(core);
++                let made = compute_creation(creation.handle(), faulted, |cache, flags| {
++                    guarded_creation(core, COMPUTE_CREATE, |feedback| {
++                        create(module, cache, flags, feedback)
++                    })
++                });
++                drop(creation);
+                 // SAFETY: the module is the device's, and the create that used it has returned; a
+                 // module may be destroyed while pipelines made of it are in use.
+                 unsafe { core.device.destroy_shader_module(module, None) };
+-                made
++                let pipeline = made.map_err(|failure| failure.error(COMPUTE_CREATE))?;
++                core.counters.count(Metric::PipelinesCreated);
++                core.counters.rise(Gauge::Pipelines);
++                Ok(pipeline)
+             }
+             Code::Heavy(heavy) => {
+                 // The cache is made of the pipeline's entry alone, and the module of the
+@@ -3845,3 +3947,7 @@ impl crate::kept::Handle for ComputePipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++#[cfg(test)]
++#[path = "tests/compute_faults.rs"]
++mod compute_faults;
+diff --git a/crates/metal2vulkan-runtime/src/tests/compute_faults.rs b/crates/metal2vulkan-runtime/src/tests/compute_faults.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3a4d59cde90e05b1cbb2a4ba21166009bcb5d03
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/compute_faults.rs
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Exercise both results of the Android driver guard without crashing a driver in a test.
++use super::*;
++use ash::vk::Handle;
++
++#[test]
++fn normal_results_never_retry() {
++    for answer in [
++        Ok(vk::Pipeline::from_raw(2)),
++        Err(CreateFailure::Returned(vk::Result::ERROR_UNKNOWN)),
++        Err(CreateFailure::Returned(vk::Result::ERROR_DEVICE_LOST)),
++        Err(CreateFailure::Returned(
++            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
++        )),
++        Err(CreateFailure::Returned(
++            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++        )),
++    ] {
++        let cache = vk::PipelineCache::from_raw(1);
++        let mut calls = 0;
++        let mut faulted = false;
++        let made = compute_creation(cache, &mut faulted, |got, flags| {
++            assert_eq!(got, cache);
++            assert!(flags.is_empty());
++            calls += 1;
++            answer
++        });
++        assert!(!faulted);
++        assert_eq!(made, answer);
++        assert_eq!(calls, 1);
++    }
++}
++
++#[test]
++fn a_fault_retries_once_with_an_uncached_unoptimized_pipeline() {
++    let cache = vk::PipelineCache::from_raw(1);
++    for retry in [
++        Ok(vk::Pipeline::from_raw(2)),
++        Err(CreateFailure::Returned(
++            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
++        )),
++        Err(CreateFailure::Fault),
++    ] {
++        let mut calls = 0;
++        let mut faulted = false;
++        let made = compute_creation(cache, &mut faulted, |got, flags| {
++            calls += 1;
++            if calls == 1 {
++                assert_eq!(got, cache);
++                assert!(flags.is_empty());
++                return Err(CreateFailure::Fault);
++            }
++            assert_eq!(got, vk::PipelineCache::null());
++            assert!(flags == vk::PipelineCreateFlags::DISABLE_OPTIMIZATION);
++            retry
++        });
++        assert_eq!(faulted, retry == Err(CreateFailure::Fault));
++        assert_eq!(made, retry);
++        assert_eq!(calls, 2);
++    }
++}
++
++#[test]
++fn repeated_faults_are_bounded_and_scoped_to_the_kernel_and_variant() {
++    let v = DispatchVariant::of_content(1);
++    let mut more = More::default();
++    let mut calls = 0;
++    for _ in 0..10_000 {
++        if let Err(error) = more.begin(v, None) {
++            assert!(matches!(
++                error,
++                Error::Vulkan {
++                    call: COMPUTE_CREATE,
++                    result: vk::Result::ERROR_UNKNOWN,
++                }
++            ));
++            continue;
++        }
++        let mut faulted = false;
++        let made = compute_creation(vk::PipelineCache::null(), &mut faulted, |_, _| {
++            calls += 1;
++            Err(CreateFailure::Fault)
++        });
++        assert_eq!(made, Err(CreateFailure::Fault));
++        assert!(more.finish(v, faulted).is_some());
++    }
++    assert_eq!(calls, 2);
++    assert!(more.pending.is_empty());
++    assert!(More::default().begin(v, None).is_ok());
++    let mut other = v;
++    other.module = Module::Tiles;
++    more.begin(other, None).unwrap();
++    assert!(more.finish(other, false).is_some());
++    other = v;
++    other.lengths = Lengths::zeros(1);
++    more.begin(other, None).unwrap();
++    assert!(more.finish(other, false).is_some());
++    other = v;
++    other.lengths.imageblock = [4, 4];
++    more.begin(other, None).unwrap();
++    assert!(more.finish(other, false).is_some());
++    for size in 2..=(VARIANT_CELLS + LISTED_VARIANTS + 1) {
++        other = v;
++        other.local[0] = size as u32;
++        more.begin(other, None).unwrap();
++        assert!(more.finish(other, true).is_some());
++    }
++    assert_eq!(more.faults.len(), VARIANT_CELLS + LISTED_VARIANTS);
++    assert!(more.begin(v, None).is_ok());
++    assert!(more.begin(other, None).is_err());
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 4ea531d10575fc9fef78e3b20e1bc133a61a3ada..c8327487e0f1349a4461cc9de66e4389e99da1ef 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
