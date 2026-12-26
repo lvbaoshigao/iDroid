@@ -1,4 +1,24 @@
 /work/
 /build/
+
+# Local AI assistant state and settings
+.agents/
+.codex/
+.claude/
+.cursor/
+.gemini/
+.opencode/
+.copilot/
+.windsurf/
+.aider.chat.history.md
+.aider.input.history
+.aider.tags.cache*/
+
+# Local editor settings and temporary files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
 __pycache__/
 .DS_Store
