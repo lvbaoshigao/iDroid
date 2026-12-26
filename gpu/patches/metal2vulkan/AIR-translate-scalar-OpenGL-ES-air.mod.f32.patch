@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Sat, 26 Dec 2026 23:45:20 +0000
+Subject: [PATCH] AIR: translate scalar OpenGL ES air.mod.f32
+
+An otherwise supported fragment pipeline can be refused before the
+first draw because this intrinsic is unknown. Accept its two-float
+signature and emit x - y * floor(x / y), preserving negative-quotient
+semantics and the native division precision note. Other spellings and
+the existing fmod lowering stay unchanged.
+
+MathFn gains a Mod variant. Consumers matching the enum exhaustively
+need a case for it. Bump SEMANTICS_VERSION to 2533.
+
+A synthetic reproducer failed with UnknownIntrinsic before the change.
+The AIR suite and 51 arithmetic tests passed. All twelve distinct
+SPIR-V modules returned the expected values on lavapipe, with and
+without driver optimization, under the Vulkan validation layer.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ .../metal2vulkan-air/src/intrinsics/math.rs   | 16 +++++--
+ .../metal2vulkan-air/src/intrinsics/tests.rs  | 39 ++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/lower/arith/math.rs   | 19 ++++++--
+ crates/metal2vulkan/src/lower/arith/mod.rs    |  1 +
+ crates/metal2vulkan/src/tests/engine_arith.rs | 45 +++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |  1 +
+ 7 files changed, 116 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index 1fb631018972b53b46a1bd21b1a5ef2278f5d5cf..f3f82f3210c7a01b8a051a2c3130f093eec82614 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -1,7 +1,7 @@
+ //! The math family: `air.[fast_]<function>[.<s|u>].<type>`, and OpenCL C's
+ //! `air.{native,half}_<function>.<type>` and `air.mad.<type>`.
+ //!
+-//! One declarative table ([`TABLE`]) lists every function stem with its domain and operand
++//! One declarative table ([`TABLE`]) lists the regular function stems with their domain and operand
+ //! shape. A float function takes an optional `fast_` prefix and no sign token; a sign-sensitive
+ //! integer function requires `.s.` or `.u.`; a sign-agnostic integer function takes neither. The
+ //! same stem may name a float and an integer function (`min`, `max`, `clamp`): the sign token
+@@ -185,6 +185,8 @@ pub enum MathFn {
+     Powr,
+     /// `air.fmod`: `x - y * trunc(x / y)`.
+     Fmod,
++    /// OpenGL ES `air.mod.f32` computes `x - y * floor(x / y)`.
++    Mod,
+     /// `air.nextafter` of `half` and `float`: the value next to `x` toward `y`.
+     NextAfter,
+     /// `air.atan2`: the arc tangent of `y / x` (operands `y`, `x`) by quadrant, in radians.
+@@ -425,9 +427,17 @@ pub(super) const TABLE: &[(&str, Domain, Shape)] = {
+ impl Math {
+     /// Parse the part of a name after `air.`: `[fast_]stem.[s|u.]type`,
+     /// `{native,half}_stem.type` of a stem [`OPENCL_STEMS`] lists and a `float` type, `mad.type` of
+-    /// a type [`MAD_TYPES`] lists, or `nextafter.type` or `ilogb.type` of a `half` or `float` one.
++    /// a type [`MAD_TYPES`] lists, `mod.f32`, or `nextafter.type` or `ilogb.type` of a `half` or `float` one.
+     /// `None` is not a math name (another family's, or an unknown one).
+     pub(super) fn parse(rest: &str) -> Option<Math> {
++        // Only the scalar, unprefixed spelling is known from iOS OpenGL ES shaders.
++        if rest == "mod.f32" {
++            return Some(Math {
++                f: MathFn::Mod,
++                precision: Precision::Precise,
++                ty: NumTy::scalar(Elem::F32),
++            });
++        }
+         if let Some(ty) = rest.strip_prefix("mad.") {
+             let ty = NumTy::parse(ty)?;
+             return MAD_TYPES.contains(&ty).then_some(Math {
+@@ -584,7 +594,7 @@ impl Math {
+             MathFn::Frexp { .. } => return Shape::Frexp,
+             MathFn::Ilogb { denormals } => return Shape::Ilogb { mode: !denormals },
+             MathFn::Mad => return Shape::Same(3),
+-            MathFn::NextAfter => return Shape::Same(2),
++            MathFn::NextAfter | MathFn::Mod => return Shape::Same(2),
+             _ => {}
+         }
+         TABLE
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+index 2fdf251c004be3e07eb055bcada7a094f0de978d..c240353b080ed825d85a559437e80df55d7ca556 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -1413,6 +1413,45 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
+     }
+ }
+ 
++#[test]
++fn glsl_mod_accepts_two_scalar_floats() {
++    let f = NumTy::scalar(Elem::F32);
++    let x = Operand::Num(f);
++    let op = air("air.mod.f32");
++    assert_eq!(
++        op,
++        AirIntrinsic::Math(Math {
++            f: MathFn::Mod,
++            precision: Precision::Precise,
++            ty: f,
++        })
++    );
++    assert_eq!(op.signature(), Signature::new(x, &[x, x]));
++    let mut t = TypeTable::new();
++    let h = Operand::Num(NumTy::scalar(Elem::F16));
++    for sig in [
++        Signature::new(x, &[x]),
++        Signature::new(x, &[x, h]),
++        Signature::new(h, &[x, x]),
++    ] {
++        let ty = fn_ty(&mut t, &sig);
++        assert_eq!(
++            classify(b"air.mod.f32", sym(), ty, &t).unwrap(),
++            DeclClass::Mismatch
++        );
++    }
++    for name in [
++        "air.mod.f16",
++        "air.mod.v2f32",
++        "air.mod.i32",
++        "air.fast_mod.f32",
++        "air.native_mod.f32",
++        "air.mod.f32.extra",
++    ] {
++        assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
++    }
++}
++
+ /// The `air.mad` overloads observed in OpenCL C and iOS OpenGL ES decode as the precise
+ /// `Mad`. Other types and spellings stay unknown.
+ #[test]
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..4ea531d10575fc9fef78e3b20e1bc133a61a3ada 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2533;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/math.rs b/crates/metal2vulkan/src/lower/arith/math.rs
+index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa31c558ab 100644
+--- a/crates/metal2vulkan/src/lower/arith/math.rs
++++ b/crates/metal2vulkan/src/lower/arith/math.rs
+@@ -829,6 +829,8 @@ pub enum FloatFn {
+     /// Metal's precise `fmod`: exact (Table 8.1), `fmod(x, ±inf) = x`. On `float` and `half` its
+     /// routine.
+     Fmod,
++    /// OpenGL ES `mod` rounds the quotient down, including for opposite signs.
++    Mod,
+     /// `dot`: the device's `OpDot`.
+     Dot,
+     // Device precision (`PrecisionNote::DeviceTranscendentals`).
+@@ -980,6 +982,7 @@ impl FloatFn {
+             | F::MaxNum
+             | F::Ldexp
+             | F::Fmod
++            | F::Mod
+             | F::Dot
+             | F::Powr
+             | F::FastPowr
+@@ -1003,7 +1006,7 @@ impl FloatFn {
+     pub fn precision(self) -> FloatPrecision {
+         use FloatFn as F;
+         match self {
+-            F::Sqrt | F::Fma | F::Fmod | F::Dot => FloatPrecision::DeviceArithmetic,
++            F::Sqrt | F::Fma | F::Fmod | F::Mod | F::Dot => FloatPrecision::DeviceArithmetic,
+             F::Rsqrt
+             | F::FastRsqrt
+             | F::FastSqrt
+@@ -1184,9 +1187,12 @@ impl FloatFn {
+ 
+     /// Whether the function divides by a device division besides its [`FloatFn::precision`]
+     /// class (`PrecisionNote::DeviceArithmetic`): `fast_atan2`'s `y / x` (the device's division)
+-    /// and `fast::tanpi`'s quotient.
++    /// and the quotients in `fast::tanpi` and OpenGL ES `mod`.
+     pub fn divides(self) -> bool {
+-        matches!(self, FloatFn::FastAtan2 { .. } | FloatFn::FastTanPi)
++        matches!(
++            self,
++            FloatFn::FastAtan2 { .. } | FloatFn::FastTanPi | FloatFn::Mod
++        )
+     }
+ 
+     /// Whether the function is lowered on 64-bit floats: `GLSL.std.450` offers the
+@@ -1543,6 +1549,13 @@ fn float_fn_core(
+                 _ => bin(fb, BinOp::FRem, a, y),
+             }
+         }
++        F::Mod => {
++            let y = arg(args, 1)?;
++            let quotient = fb.binary_no_contraction(BinOp::FDiv, a, y)?;
++            let floor = glsl(fb, GlslOp::Floor, &[quotient])?;
++            let product = fb.binary_no_contraction(BinOp::FMul, y, floor)?;
++            fb.binary_no_contraction(BinOp::FSub, a, product)
++        }
+         F::Dot => bin(fb, BinOp::Dot, a, arg(args, 1)?),
+         F::Rsqrt => g1(fb, GlslOp::InverseSqrt),
+         F::FastRsqrt => g1(fb, GlslOp::InverseSqrt),
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+index ba62c13f57c15b4abd99ba66b94d82dc2224d9a6..e4e11394a9ff5479e308ebdb8dc41a95c49d3a42 100644
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -1597,6 +1597,7 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
+         M::FMax | M::Max => Fun::Float(F::Max),
+         M::Powr => Fun::Float(F::Powr),
+         M::Fmod => Fun::Float(F::Fmod),
++        M::Mod => Fun::Float(F::Mod),
+         M::Atan2 => Fun::Float(F::Atan2),
+         M::Fma => Fun::Float(F::Fma),
+         M::Mix => Fun::Float(F::Mix),
+diff --git a/crates/metal2vulkan/src/tests/engine_arith.rs b/crates/metal2vulkan/src/tests/engine_arith.rs
+index 8d395270dc2422d1f5320d2f154ac302e7872cf0..a0cd8b514d4b5a69a2db51865e6bc67af4158bda 100644
+--- a/crates/metal2vulkan/src/tests/engine_arith.rs
++++ b/crates/metal2vulkan/src/tests/engine_arith.rs
+@@ -4880,3 +4880,48 @@ fn half_functions_answer_the_device_s_nan() {
+     };
+     nans_are_the_device_s(&bitcode, &ks, true, &["half_asin"], &|_| true);
+ }
++
++/// OpenGL ES GLSL mod uses floor even for negative quotients. Truncation gives the
++/// wrong side of zero for both opposite-sign cases.
++#[test]
++fn glsl_mod_uses_floor() {
++    let ks = [
++        ("mod_negative", -0.25, 1.0, 0.75_f32),
++        ("mod_negative_period", 0.25, -1.0, -0.75),
++        ("mod_positive", 5.25, 2.0, 1.25),
++        ("mod_multiple", -4.0, 2.0, 0.0),
++    ]
++    .map(|(name, x, y, want)| Kernel {
++        name,
++        body: format!(
++            "{}{}  %r = call float @air.mod.f32(float %x, float %y)\n",
++            of("x", x),
++            of("y", y)
++        ),
++        float: true,
++        want: Some(want.to_bits()),
++        needs: &[],
++        note: None,
++    });
++    let text = module(&ks).replace(
++        DECLS,
++        &format!("{DECLS}declare float @air.mod.f32(float, float)\n"),
++    );
++    let Some(bitcode) = assemble("glsl-mod", &text) else {
++        return;
++    };
++    for stem in PROFILES {
++        let p = profile(stem).expect("profile");
++        for k in &ks {
++            let what = format!("{} on {stem}", k.name);
++            let a = compile(&bitcode, k.name, &p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
++            let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++            assert!(
++                a.precision.contains(&PrecisionNote::NativeDivision),
++                "{what}"
++            );
++            assert_eq!(count_op(&words, crate::spv::Op::FRem), 0, "{what}");
++            assert_eq!(Some(interpret(&bitcode, k.name, &p)), k.want, "{what}");
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 18e3947eea7face80390ec8efa618b8cddfafae7..626c188f35324728e3883094e8a56fc73b343f69 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -8488,6 +8488,7 @@ variant	metal2vulkan-air::intrinsics::MathFn::MadSat	MadSat(Sign)
+ variant	metal2vulkan-air::intrinsics::MathFn::Max	Max
+ variant	metal2vulkan-air::intrinsics::MathFn::Min	Min
+ variant	metal2vulkan-air::intrinsics::MathFn::Mix	Mix
++variant	metal2vulkan-air::intrinsics::MathFn::Mod	Mod
+ variant	metal2vulkan-air::intrinsics::MathFn::Mul24	Mul24(Sign)
+ variant	metal2vulkan-air::intrinsics::MathFn::MulHi	MulHi(Sign)
+ variant	metal2vulkan-air::intrinsics::MathFn::NextAfter	NextAfter
