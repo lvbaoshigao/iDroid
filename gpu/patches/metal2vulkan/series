@@ -92,3 +92,4 @@ Runtime-query-the-copy-aspect-for-linear-image-align.patch
 Runtime-disable-tile-image-reads-on-Mali-r49p1.patch
 AIR-translate-scalar-OpenGL-ES-air.mod.f32.patch
 Runtime-bound-repeat-compute-compiler-faults.patch
+Runtime-limit-driver-faults-in-internal-compute-pipe.patch
