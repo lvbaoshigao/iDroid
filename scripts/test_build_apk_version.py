@@ -36,6 +36,8 @@ class ApkVersion(unittest.TestCase):
                               env={**self.env, **overrides}, capture_output=True, text=True,
                               timeout=30)
         self.assertEqual(done.returncode, 42, done.stdout + done.stderr)
+        # apk.yml treats this prefix on stdout as a missing APK component.
+        self.assertNotRegex(done.stdout, r"(?m)^build-apk.sh: no")
         args = (self.root / "args").read_text().splitlines()
         self.assertEqual(args[args.index("--version-name") + 1], name)
         self.assertEqual(args[args.index("--version-code") + 1], code)
@@ -53,7 +55,7 @@ class ApkVersion(unittest.TestCase):
     def test_code_override(self):
         self.check_version("0.0-unknown", "12", VERSION_CODE="12")
 
-    def test_tagged_checkout(self):
+    def test_checkout_before_and_after_first_tag(self):
         def git(*args):
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
                             *args], cwd=self.root, env={**self.env, "PATH": os.environ["PATH"]},
@@ -62,6 +64,7 @@ class ApkVersion(unittest.TestCase):
         git("init")
         git("commit", "--allow-empty", "-m", "first")
         git("commit", "--allow-empty", "-m", "second")
+        self.check_version("0.0-unknown", "2")
         git("tag", "v0.3")
         self.check_version("0.3", "2")
         self.check_version("release", "23", VERSION_NAME="release", VERSION_CODE="23")
