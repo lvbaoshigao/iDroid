@@ -10,7 +10,7 @@ semantics and the native division precision note. Other spellings and
 the existing fmod lowering stay unchanged.
 
 MathFn gains a Mod variant. Consumers matching the enum exhaustively
-need a case for it. Bump SEMANTICS_VERSION to 2730.
+need a case for it. Bump SEMANTICS_VERSION to 2731.
 
 The regression covers negative operands and periods, positive values,
 and exact multiples across three device profiles. It checks the floor
@@ -129,15 +129,15 @@ index 0f960830ecdc752b075166c84eac70c848237c74..d3c02b504e263657a853ce93a253412a
  /// `Mad`. Other types and spellings stay unknown.
  #[test]
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 4ff0a2423aec66403fd9785687c9e6e036486387..d466c2389956ecc2382558ebcdcd2eabc04b1495 100644
+index d466c2389956ecc2382558ebcdcd2eabc04b1495..8d5d5c284aad511eedd1a049ac5a00425ee84bd7 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -58,7 +58,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2729;
-+pub const SEMANTICS_VERSION: u32 = 2730;
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 2731;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
