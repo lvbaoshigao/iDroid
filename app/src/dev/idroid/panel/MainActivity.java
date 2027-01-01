@@ -98,6 +98,7 @@ public class MainActivity extends Activity {
     private PanelView panel;
     private GestureBlocker gestureBlocker;
     private GestureSystemBars gestureSystemBars;
+    private GestureTouchDispatcher capturedInput;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -628,7 +629,9 @@ public class MainActivity extends Activity {
         setContentView(root);
         if (phone && Build.VERSION.SDK_INT >= 29) {
             gestureSystemBars = new GestureSystemBars(getWindow());
+            capturedInput = new GestureTouchDispatcher(findViewById(android.R.id.content), panel);
             gestureBlocker = new GestureBlocker(this, () -> {
+                capturedInput.cancel();
                 panel.cancelTouches();
                 gestureSystemBars.setBlocked(androidGesturesBlocked());
                 applyImmersiveMode();
@@ -856,6 +859,7 @@ public class MainActivity extends Activity {
                     private boolean fromEdge;     // a gesture from an edge owned by iOS (taken or not)
                     private boolean swiped;       // by a finger from an edge: no key's Back
                     private boolean homeGesture;  // right-edge swipe mapped to iOS's bottom-edge Home swipe
+                    private boolean capturedGesture;
 
                     @Override
                     public void onBackStarted(BackEvent e) {
@@ -864,6 +868,11 @@ public class MainActivity extends Activity {
                         boolean right = swipeEdge == BackEvent.EDGE_RIGHT;
                         // A key's Back names an edge too, but no finger (0 or NaN).
                         swiped = (left || right) && (e.getTouchX() > 0f || e.getTouchY() > 0f);
+                        capturedGesture = swiped && androidGesturesBlocked();
+                        if (androidGesturesBlocked()) {
+                            following = fromEdge = homeGesture = false;
+                            return;
+                        }
                         boolean rightForIos = right && rightEdgeForwardsToIos(MainActivity.this);
                         boolean rightForHome = right && !rightForIos && Device.current(MainActivity.this).ios();
                         fromEdge = !mac && !vision && (left || rightForIos || rightForHome);
@@ -879,7 +888,7 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (!following) return;
+                        if (!following || androidGesturesBlocked()) return;
                         float[] at = inPanel(e);
                         if (homeGesture) {
                             boolean hasTouch = e.getTouchX() != 0f || e.getTouchY() != 0f;
@@ -891,14 +900,18 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onBackCancelled() {
-                        if (following) panel.backEnd(false);
+                        if (following && !androidGesturesBlocked()) panel.backEnd(false);
+                        capturedGesture = false;
                         following = fromEdge = homeGesture = swiped = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromEdge = fromEdge, wasSwiped = swiped;
+                        boolean wasCaptured = capturedGesture || (wasSwiped && androidGesturesBlocked());
+                        capturedGesture = false;
                         following = fromEdge = homeGesture = swiped = false;
+                        if (wasCaptured) return;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
                         else if (!wasSwiped && macControls != null && macControls.commandDelete()) return;
@@ -1210,10 +1223,9 @@ public class MainActivity extends Activity {
     private void capturedTouch(MotionEvent event) {
         if (gestureSystemBars != null && (event.getActionMasked() == MotionEvent.ACTION_DOWN
                 || event.getActionMasked() == MotionEvent.ACTION_UP)) gestureSystemBars.keepHidden();
-        int[] location = new int[2];
-        getWindow().getDecorView().getLocationOnScreen(location);
-        event.offsetLocation(-location[0], -location[1]);
-        dispatchGuestTouch(event);
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) touchTaken = false;
+        else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) touchTaken = true;
+        capturedInput.dispatch(event);
     }
 
     /** The panel in a container padded by the navigation bar or gesture room strips. */
@@ -2291,6 +2303,7 @@ public class MainActivity extends Activity {
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
         if (gestureBlocker != null) { gestureBlocker.stop(); gestureBlocker = null; }
+        if (capturedInput != null) { capturedInput.cancel(); capturedInput = null; }
         if (gestureSystemBars != null) { gestureSystemBars.setBlocked(false); gestureSystemBars = null; }
         if (panel != null) panel.cancelGuestLock();
         if (linkRetiring) stopLink();

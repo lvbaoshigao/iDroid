@@ -23,10 +23,11 @@ shortcut; holds still adjust iOS volume. The existing iOS screenshot chord stays
 Settings explain that Android screenshots normally use Power and Volume down, and
 that custom ROMs can use another shortcut. Power-key behavior is unchanged.
 
-Restoring gestures with the shortcut leaves it armed for the current activity, so the same
-sequence disables them again. Turning the feature off explicitly in Settings disarms it.
-Only the enabled preference persists; recreating an activity while gestures are restored
-starts with gestures restored and the shortcut disarmed.
+Restoring gestures with the shortcut pauses capture and keeps the Settings switch on, so
+the same sequence disables them again. This pause belongs to the running app process and
+survives activity recreation. Turning the feature off explicitly in Settings disarms the
+shortcut; turning it on resets the pause. Starting a new app process follows the saved
+Settings switch.
 
 ## Google interfaces
 
@@ -70,8 +71,14 @@ helper checks that its UID is zero. Private stdin/stdout pipes carry session com
 acknowledgments and MotionEvent parcels. Parcels stay on the same Android device, keeping
 its touch calibration, rotation, pointer IDs and history. Session numbers and helper
 identity reject stale events and late startup results. The app drops the original window
-touch/stylus stream and dispatches captured events through its normal view hierarchy once.
-Mouse and keyboard input keep their existing paths.
+touch/stylus stream and dispatches captured events to its content hierarchy once, keeping
+buttons and overlays available. It skips DecorView, whose Android back-gesture interception
+still runs on manually delivered events. If the initial DOWN misses the content (for example,
+at a temporarily inset bottom edge), the panel owns that complete gesture, including its
+MOVE history, additional pointers and final UP/CANCEL. Coordinates are translated from the
+display to the chosen view without modifying the original event. Mode changes cancel that
+view's active gesture. Android predictive-back callbacks cannot inject synthetic contacts
+over captured fingers. Mouse and keyboard input keep their existing paths.
 
 The helper owns its input monitor and its own status-bar Binder token. It never writes a
 global setting, changes the navigation mode, acquires device ownership or modifies another
@@ -99,6 +106,9 @@ the surface owner and rejects insets mutations inside simulated framework callba
 replays coalesced control loss, rejection without a retry loop, deferred release, stop before
 readiness, rapid restarts, stale callbacks and the Android 10 fallback. It also enforces the
 short Chinese setting descriptions.
+test_gesture_capture.py replays a bottom-edge DOWN outside the content, guest rim recognition,
+pointer metadata and history, button ownership, cancellation and repeated recovery toggles
+across activity recreation against the production dispatcher and capture controller.
 
 On each supported rooted device, also check:
 
@@ -113,6 +123,8 @@ On each supported rooted device, also check:
    Repeated top/bottom swipes must not reveal a bar background or intercept iOS's gesture.
    Check iOS's own Home indicator separately from the Android navigation bar, which capture
    intentionally hides. Repeated Control Center and Home swipes must not crash the app.
+   Restore navigation with the shortcut, recreate the activity, then repeat the shortcut:
+   it must request capture again, with the Settings switch still on throughout.
 4. Settings, permission dialogs, another app, the lock screen, picture in picture and split
    screen restore Android navigation. Returning respects the saved opt-in.
    The shortcut and count rows are disabled with the main switch off. With it on, conflicting

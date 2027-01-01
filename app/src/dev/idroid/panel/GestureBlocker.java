@@ -27,6 +27,9 @@ final class GestureBlocker {
     static final String SHORTCUT = "android-gesture-shortcut";
     static final String COUNT = "android-gesture-press-count";
     private static final CopyOnWriteArraySet<GestureBlocker> live = new CopyOnWriteArraySet<>();
+    // A shortcut pauses capture for this app process; it never removes the user's opt-in.
+    // Keep this across activity recreation so the same keys can always capture again.
+    private static boolean restored;
 
     private final Activity activity;
     private final SharedPreferences prefs;
@@ -40,7 +43,7 @@ final class GestureBlocker {
             reconcile();
         });
     };
-    private boolean focused, stopped, armed, blocked, launching;
+    private boolean focused, stopped, blocked, launching;
     private int generation, nextSession, requested;
     private Helper helper;
     private Runnable startupTimeout;
@@ -51,7 +54,6 @@ final class GestureBlocker {
         this.changed = changed;
         this.touch = touch;
         prefs = prefs(activity);
-        armed = enabled(activity);
         prefs.registerOnSharedPreferenceChangeListener(preferences);
         live.add(this);
     }
@@ -76,15 +78,15 @@ final class GestureBlocker {
                 GestureToggleKeys.clampCount(mode, count(c))).apply();
     }
 
-    /** An explicit change in Settings arms/disarms the shortcut as well as capture. */
+    /** An explicit change in Settings arms/disarms the shortcut and resets a temporary restore. */
     static void setEnabled(Context c, boolean on) {
         if (on && !HostPrivilege.hasSuBinary()) {
             Toast.makeText(c, R.string.android_gestures_root_required, Toast.LENGTH_LONG).show();
             return;
         }
+        restored = false;
         prefs(c).edit().putBoolean(ENABLED, on).apply();
         for (GestureBlocker g : live) {
-            g.armed = on;
             g.keys.cancel();
             g.reconcile();
         }
@@ -98,19 +100,22 @@ final class GestureBlocker {
     boolean isBlocked() { return blocked; }
 
     void volumeKey(KeyEvent e) {
-        if (!focused || !armed || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP)) return;
+        if (!focused || stopped || !enabled(activity)
+                || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP)) return;
         keys.configure(shortcut(activity), count(activity));
         int remaining = keys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                 e.getAction() == KeyEvent.ACTION_DOWN, e.getRepeatCount() != 0, e.isCanceled(), e.getEventTime());
         if (remaining < 0) return;
-        boolean restore = enabled(activity);
+        boolean restore = !restored;
         if (remaining > 0) {
             show(activity.getString(restore ? R.string.android_gestures_restore_progress
                     : R.string.android_gestures_block_progress, remaining));
         } else {
-            // Keep the shortcut armed after it restores navigation, so the same sequence blocks again.
-            prefs.edit().putBoolean(ENABLED, !restore).apply();
-            reconcile();
+            restored = restore;
+            for (GestureBlocker g : live) {
+                g.keys.cancel();
+                g.reconcile();
+            }
             show(activity.getString(restore ? R.string.android_gestures_restored : R.string.android_gestures_blocking));
         }
     }
@@ -121,14 +126,13 @@ final class GestureBlocker {
         reconcile();
     }
 
-    private boolean wanted() { return !stopped && focused && enabled(activity); }
+    private boolean wanted() { return !stopped && focused && enabled(activity) && !restored; }
 
     private void reconcile() {
         if (!wanted()) {
             closeHelper();
             return;
         }
-        armed = true;
         if (activity instanceof MainActivity) ((MainActivity) activity).unpinIfPinned();
         if (helper == null) {
             if (!launching) start();
@@ -250,7 +254,7 @@ final class GestureBlocker {
     private void fail(Helper h) {
         if (helper != h) return;
         closeHelper();
-        armed = false;
+        restored = false;
         keys.cancel();
         prefs.edit().putBoolean(ENABLED, false).apply();
         show(activity.getString(R.string.android_gestures_failed));
