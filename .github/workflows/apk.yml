@@ -334,7 +334,11 @@ jobs:
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          # Missing Git metadata uses a fallback version and does not omit a packaged part.
+          if grep '^build-apk.sh: no' build/apk.log |
+             grep -vE '^build-apk.sh: no git (tag|history):'; then
+            exit 1
+          fi
           unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
             cmp - build/guest-airplay/H264H7.videoencoder
           for side in phone watch; do
