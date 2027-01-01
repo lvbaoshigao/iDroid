@@ -1,0 +1,378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 15:52:54 +0800
+Subject: [PATCH] :bug: Present the newest live IOSurface texture
+
+Destroy and context-close remove live table entries before cleaning surface
+names. Selecting only the newest name can falsely refuse a present while an
+older texture of the same surface is live. Search newest first under the
+names, contexts and table locks and retain the first live texture. Use the
+same live selection for generation lookup. Fill the span held by the present
+instead of looking up names again after the selected texture can be retired
+or replaced. Keep waits and resource destruction outside these locks.
+
+Guard: helper and decoder regressions retain stale names across table
+retirement, check older live textures and reject an entirely dead surface.
+A two-cache regression retires the selected texture, checks that fresh lookup
+falls back to the other cache, and verifies the held span still fills only
+the original cache. The fill API accepts a span rather than an IOSurface ID.
+This does not assert the race's frequency in games.
+
+Final validation: Rust syntax parsing and patch/source identity checks.
+The final revision still needs compiled and GPU/device-test validation;
+local builds are disabled at the user's request.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ crates/reims-vgpu/src/graphics.rs            |   5 +-
+ crates/reims-vgpu/src/graphics/decode/mod.rs | 256 ++++++++++++++++---
+ docs/lessons.md                              |   1 +
+ 3 files changed, 222 insertions(+), 40 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index d444ac6274b09c2652c90afaf43954f89c6f5c13..07211aca4f46b4d4a99988cd86172885b6412648 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -7603,9 +7603,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // The pages as of the present's generation, where the surface has a device cache:
+                 // the fill is committed here, and the present waits for it in the present queue.
+                 let fill = generation.and_then(|generation| {
+-                    let filled = entry::run(|| {
+-                        decoder.fill_presented(&self.device, iosurface_id, generation)
+-                    });
++                    let filled =
++                        entry::run(|| decoder.fill_presented(&self.device, span, generation));
+                     filled.unwrap_or_else(|raise| {
+                         log::warn!(
+                             kind:% = raise;
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 0f84f1e8dc1ad3432e118a15cf8047a38806713c..e8db152a1449070463492c87a6e024aadb1f394f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -86,7 +86,8 @@
+ //! held while a heap over a block of it is made and stored, and while a `POOL_GIVE` asks whether
+ //! an object lies in the block), `libraries`, `contexts`, a context's table, then the compiles'
+ //! pending set (`super::compile`, asked under the table's lock as a compiled pipeline is stored);
+-//! and `surface_views` before `surface_caches`. The contexts' Private blocks' ledger
++//! `surfaces` before `contexts` and a context's table while a present finds its newest live
++//! texture; and `surface_views` before `surface_caches`. The contexts' Private blocks' ledger
+ //! ([`PrivateBlocks`]) comes before `contexts`: a `PRIVATE_GIVE` holds it while it asks whether an
+ //! object lies in the block, and a make that looks up the block its pin lies in takes it alone
+ //! (`GraphicsDecoder::pin_block`).
+@@ -1743,6 +1744,20 @@ struct SurfaceNames {
+ }
+ 
+ impl SurfaceNames {
++    /// Reads the newest live texture of `iosurface_id`, skipping names whose table entries a
++    /// destroy or context close has already removed before it forgets their surface names.
++    fn newest_live<R>(
++        &self,
++        iosurface_id: u32,
++        mut read: impl FnMut(u64, Option<u64>) -> Option<R>,
++    ) -> Option<R> {
++        self.by_surface
++            .get(&iosurface_id)?
++            .iter()
++            .rev()
++            .find_map(|&object_id| read(object_id, self.writers.get(&object_id).copied()))
++    }
++
+     /// Texture `obj_id`, which names no surface ([`Self::forget`]), names IOSurface
+     /// `iosurface_id` from now, the latest of its textures, its copy's writers at `writers` in
+     /// the region where its message gave them.
+@@ -3794,25 +3809,18 @@ impl<P: Platform> GraphicsDecoder<P> {
+         );
+     }
+ 
+-    /// Fills the device cache of the block the texture a present of IOSurface `iosurface_id`
+-    /// shows lies in, where it holds an older CPU generation than `generation` ([`surface_cache`]):
+-    /// the wait for the fill, which the present makes; `None` where it need wait for none.
++    /// Fills the device cache of the held present's `span`, where it holds an older CPU
++    /// generation than `generation` ([`surface_cache`]): the wait for the fill, which the present
++    /// makes; `None` where it need wait for none. The span is the selected texture's, not a fresh
++    /// lookup of surface names that may have changed since selection.
+     pub(crate) fn fill_presented(
+         &self,
+         device: &P::Device,
+-        iosurface_id: u32,
++        span: Option<(u64, u64)>,
+         generation: u64,
+     ) -> RaiseResult<Option<FillWait>> {
+-        let shown = (self.shared.surfaces.lock().by_surface.get(&iosurface_id))
+-            .and_then(|textures| textures.last().copied());
+-        let block = shown.and_then(|obj_id| {
+-            self.context_state(context_of(obj_id))?
+-                .with_live(obj_id, |e| e.span)
+-                .flatten()
+-                .map(|(at, _)| at)
+-        });
+-        match block {
+-            Some(block) => {
++        match span {
++            Some((block, _)) => {
+                 self.settle_surface(block);
+                 self.surface_caches.fill_now(device, block, generation)
+             }
+@@ -3823,11 +3831,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// The CPU's generation of IOSurface `iosurface_id`, as the kext last wrote it in its cached
+     /// block's header: what a present of it now shows ([`Self::fill_presented`]).
+     pub(crate) fn surface_generation(&self, iosurface_id: u32) -> Option<u64> {
+-        let obj_id = self.surface_textures(iosurface_id).last().copied()?;
+-        let (block, _) = self
+-            .context_state(context_of(obj_id))?
+-            .with_live(obj_id, |e| e.span)
+-            .flatten()?;
++        let (_, _, span) = self.with_surface_texture(iosurface_id, |_, entry| entry.span)?;
++        let (block, _) = span?;
+         surface_cache::cpu_generation(&self.shared.region, block)
+     }
+ 
+@@ -4893,34 +4898,44 @@ impl<P: Platform> GraphicsDecoder<P> {
+     }
+ 
+     /// The textures IOSurface `iosurface_id` is named by, oldest first: those over its plane 0,
+-    /// the newest of which a present of it shows ([`Self::surface_present`]).
++    /// the newest live one of which a present of it shows ([`Self::surface_present`]).
+     pub(crate) fn surface_textures(&self, iosurface_id: u32) -> Vec<u64> {
+         (self.shared.surfaces.lock().by_surface.get(&iosurface_id))
+             .cloned()
+             .unwrap_or_default()
+     }
+ 
++    /// Reads a surface's newest live texture under its names' lock and its context's table's
++    /// read lock. No platform wait or resource release runs while either lock is held.
++    fn with_surface_texture<R>(
++        &self,
++        iosurface_id: u32,
++        mut read: impl FnMut(&P::Texture, &Entry<P>) -> R,
++    ) -> Option<(u64, Option<u64>, R)> {
++        let names = self.shared.surfaces.lock();
++        let contexts = self.shared.contexts.lock();
++        names.newest_live(iosurface_id, |object_id, writers| {
++            contexts
++                .get(&context_of(object_id))?
++                .with_live(object_id, |entry| match &entry.handle {
++                    ObjHandle::Texture(texture) => Some((object_id, writers, read(texture, entry))),
++                    _ => None,
++                })
++                .flatten()
++        })
++    }
++
+     /// What a present of IOSurface `iosurface_id` shows ([`SurfacePresent`]). The caller holds its
+     /// own reference to the texture: a destroy of it after this leaves it drawable. Counted where
+     /// the device caches' copies are staged ([`surface_cache::Caches::count_present`]).
+     pub(crate) fn surface_present(&self, iosurface_id: u32) -> Option<SurfacePresent<P>> {
+         self.surface_caches.count_present();
+-        let (obj_id, writers_at) = {
+-            let names = self.shared.surfaces.lock();
+-            let obj_id = *names.by_surface.get(&iosurface_id)?.last()?;
+-            (obj_id, names.writers.get(&obj_id).copied())
+-        };
+-        let (texture, view, span, over_cache) = self
+-            .context_state(context_of(obj_id))?
+-            .with_live(obj_id, |e| match &e.handle {
+-                ObjHandle::Texture(texture) => {
+-                    let view = e.shown_view.clone().unwrap_or_default();
+-                    let over_cache = (e.over_cache || e.shape.is_some()) && !e.over_view;
+-                    Some((texture.clone_ref(), view, e.span, over_cache))
+-                }
+-                _ => None,
+-            })
+-            .flatten()?;
++        let (obj_id, writers_at, (texture, view, span, over_cache)) =
++            self.with_surface_texture(iosurface_id, |texture, entry| {
++                let view = entry.shown_view.clone().unwrap_or_default();
++                let over_cache = (entry.over_cache || entry.shape.is_some()) && !entry.over_view;
++                (texture.clone_ref(), view, entry.span, over_cache)
++            })?;
+         let queued = over_cache
+             && span.is_some_and(|(block, _)| {
+                 self.surface_caches.has(block) && self.surface_caches.identity(block).is_none()
+@@ -9350,6 +9365,173 @@ mod tests {
+         assert!(names.by_surface.is_empty() && names.named.is_empty() && names.writers.is_empty());
+     }
+ 
++    #[test]
++    fn newest_live_surface_lookup_skips_names_awaiting_destroy_cleanup() {
++        let mut names = super::SurfaceNames::default();
++        let mut live = std::collections::HashMap::from([(91, 16), (23, 32), (57, 48)]);
++        names.name(91, 0x40, Some(0x1000));
++        names.name(23, 0x40, Some(0x2000));
++        names.name(57, 0x40, Some(0x3000));
++        names.name(42, 0x41, Some(0x4000));
++        for (object, wanted) in [(57, (48, 0x3000)), (23, (32, 0x2000)), (91, (16, 0x1000))] {
++            let found = names.newest_live(0x40, |candidate, writers| {
++                live.get(&candidate).map(|&width| (width, writers.unwrap()))
++            });
++            assert_eq!(found, Some(wanted));
++            live.remove(&object);
++        }
++        assert!(
++            names
++                .newest_live(0x40, |candidate, _| live.get(&candidate))
++                .is_none()
++        );
++        assert!(
++            names
++                .newest_live(0x41, |candidate, _| live.get(&candidate))
++                .is_none()
++        );
++        assert!(
++            names
++                .newest_live(0x42, |candidate, _| live.get(&candidate))
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn a_present_skips_surface_names_whose_table_entries_are_retired() {
++        let platform = Arc::new(FakePlatform::new());
++        let device = platform.device();
++        let decoder = GraphicsDecoder::<FakePlatform>::new(
++            Arc::clone(&platform),
++            Arc::new(Region::new(0x10000).unwrap()),
++        );
++        for (context, width) in [(9u32, 16u64), (2, 32), (5, 48)] {
++            let descriptor = platform.texture_descriptor(&TextureDesc {
++                width,
++                height: 4,
++                ..TextureDesc::default()
++            });
++            let texture = device.new_texture(&descriptor).unwrap();
++            let object = (u64::from(context) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
++            decoder.store(
++                object,
++                Entry::of(ObjHandle::Texture(texture)).over(Some((width * 256, 4096))),
++            );
++            decoder.shared.surfaces.lock().name(object, 0x40, None);
++        }
++        let mut retired = Vec::new();
++        for (context, width) in [(5, 48), (2, 32), (9, 16)] {
++            let presented = decoder.surface_present(0x40).unwrap();
++            assert_eq!(presented.owner, context);
++            assert_eq!(presented.texture.width(), width);
++            assert_eq!(presented.span, Some((width * 256, 4096)));
++            let object = (u64::from(context) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
++            let state = decoder.context_state(context).unwrap();
++            retired.push(state.remove_after(object, Vec::new()).unwrap());
++            assert_eq!(decoder.surface_textures(0x40).len(), 3);
++            assert!(
++                decoder
++                    .fill_presented(&device, presented.span, 1)
++                    .unwrap()
++                    .is_none()
++            );
++        }
++        assert!(decoder.surface_present(0x40).is_none());
++        assert!(decoder.surface_present(0x41).is_none());
++        assert!(
++            decoder
++                .with_surface_texture(0x40, |_, entry| entry.span)
++                .is_none()
++        );
++        assert!(decoder.surface_generation(0x40).is_none());
++        assert!(decoder.fill_presented(&device, None, 1).unwrap().is_none());
++        drop(retired);
++    }
++
++    #[test]
++    fn a_present_fills_its_selected_cache_after_the_texture_is_retired() {
++        use super::surface_cache::tests::{
++            cache_id, cached, complete_staged, copies, use_surfaces,
++        };
++        use super::surface_pages::tests::BLOCK;
++
++        let mut rig = cached();
++        let fallback_block = BLOCK + 0x10000;
++        let length = 2 * rig.page;
++        assert_eq!(
++            rig.pages_cached(fallback_block, &[(4, 2)], length, true),
++            RGFX_STATUS_OK
++        );
++        use_surfaces(
++            &mut rig,
++            1,
++            0x100,
++            &[(BLOCK, 1, false), (fallback_block, 1, false)],
++        );
++        complete_staged(&rig);
++        let descriptor = rig.p.texture_descriptor(&TextureDesc {
++            width: 4,
++            height: 4,
++            ..TextureDesc::default()
++        });
++        let fallback_object = (2_u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 0x10;
++        let selected_object = (5_u64 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 0x10;
++        for (object, block) in [(fallback_object, fallback_block), (selected_object, BLOCK)] {
++            let texture = rig.device.new_texture(&descriptor).unwrap();
++            rig.dec.store(
++                object,
++                Entry::of(ObjHandle::Texture(texture)).over(Some((block, length))),
++            );
++            rig.dec.shared.surfaces.lock().name(object, 0x40, None);
++        }
++        let selected_cache = cache_id(&rig);
++        let fallback_cache = Arg::obj(rig.dec.caches().buffer(fallback_block).unwrap())
++            .as_obj()
++            .unwrap()
++            .0;
++        assert_ne!(selected_cache, fallback_cache);
++        let presented = rig.dec.surface_present(0x40).unwrap();
++        assert_eq!(presented.span, Some((BLOCK, length)));
++        let retired = rig
++            .dec
++            .context_state(5)
++            .unwrap()
++            .remove_after(selected_object, Vec::new())
++            .unwrap();
++        assert_eq!(rig.dec.surface_textures(0x40).len(), 2);
++        assert_eq!(
++            rig.dec.surface_present(0x40).unwrap().span,
++            Some((fallback_block, length))
++        );
++        let mark = rig.p.call_log().mark();
++        let fill = rig
++            .dec
++            .fill_presented(&rig.device, presented.span, 2)
++            .unwrap()
++            .expect("the selected cache needs its new generation");
++        let selected_copies = copies(&rig.p.call_log().since(mark));
++        assert!(!selected_copies.is_empty());
++        assert!(selected_copies.iter().all(|&(source, destination)| {
++            destination == selected_cache && source != fallback_cache
++        }));
++        complete_staged(&rig);
++        assert!(fill.done());
++        let mark = rig.p.call_log().mark();
++        let fill = rig
++            .dec
++            .fill_presented(&rig.device, Some((fallback_block, length)), 2)
++            .unwrap()
++            .expect("the fallback cache has not been filled");
++        let fallback_copies = copies(&rig.p.call_log().since(mark));
++        assert!(!fallback_copies.is_empty());
++        assert!(fallback_copies.iter().all(|&(source, destination)| {
++            destination == fallback_cache && source != selected_cache
++        }));
++        complete_staged(&rig);
++        assert!(fill.done());
++        drop(retired);
++    }
++
+     /// A pipeline's functions read each constant's value as its type's lanes read it,
+     /// little-endian, before its bytes in order: a `uint` in hex, a `float` in decimal, a vector's
+     /// lanes each (a `half2`, a `bool3`, a `short2`), and a type no constant takes by its number
+diff --git a/docs/lessons.md b/docs/lessons.md
+index c4bde39796be2c7a7cbe5327b6d7740f6b08c1f8..583d9e63f6dccf7c29d9f29a98647f852c42abbe 100644
+--- a/docs/lessons.md
++++ b/docs/lessons.md
+@@ -31,6 +31,7 @@ The other 10 were upkeep of the build and the releases.
+ 
+ ## The platform and the runtime
+ 
++- An IOSurface's newest texture name can outlive its live table entry while a destroy or context close finishes. Looking up only that name falsely refuses a present even when an older texture over the same surface remains live; generation lookup must choose the same way, and cache filling must use the held present's span rather than look up the names again. Read the names in reverse creation order under their lock and retain the first live texture under its table's read lock. To spot the race, retire the newest entry while deliberately leaving its name, then check that a present selects the older live texture and still refuses once every entry is gone (`graphics/decode/mod.rs`, `a_present_skips_surface_names_whose_table_entries_are_retired`).
+ - A block that a C client passes as a command buffer handler can have no Objective-C class. Metal on an M4 Pro schedules and completes such a global block. ARC can try to retain the argument on entry, before the first line of the method, and an array of objects sends the block messages too. When a handler fails at registration, check how the method takes the block as well as how it stores it. Use the Blocks runtime for both stages and release each copy after its call. A test that records the destruction of each capture between calls catches an array that holds them all to the end of the stage.
+ - A thread waiting for a pool to empty can take the only wake meant for a worker. In a two-thread compile pool test one finish held a thread. A query waited for idle, then the free worker went back to sleep behind it because the next finish was of the same context. On a shared condition variable the next context's reply woke just the query in 32 of 32 trials. The query found work and slept again. The reply waited for the slow finish. Give the idle wait its own condition variable. To spot this, check who else waits on a condition signalled with `notify_one` and whether every one of them can do the work.
+ - The identity of a shared event does not tell you which listener it gets. On an M4 Pro with macOS 27.2.1, `IOSurfaceSharedEvent` returned the Metal event itself. Sending Metal's `dispatchQueue` getter to an `IOSurfaceSharedEventListener` there raised an unrecognised selector in the bundle. A check with a Metal listener alone misses it. Register both kinds, let go of the listener and its queue, then signal the event. Both notifications run on the queue passed at registration, with the value asked for (measured, 32 repetitions per kind). The bundle's `test_reply_reader_event` checks that the pending notification holds the queue.

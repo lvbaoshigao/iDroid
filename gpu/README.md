@@ -506,17 +506,21 @@ Metal load and store, then initial Vulkan load and store numbers. For example
 render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
 
-For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
-shader names at creation. Match a pipeline state ID in the driver's outstanding work
+For a device loss, use `--trace-pipelines` to log the guest pipeline IDs, library IDs,
+shader names, labels, attachment formats and blend equations at creation. It also logs
+depth/stencil state IDs, comparisons, write enables and stencil operations. Match a pipeline
+state ID in the driver's outstanding work
 to a `pipeline 0x…` line from the same run. This works even if the command buffer
 never completes. It does not trace draws or identify which instruction faulted.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
-every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
-fragment textures and every colour attachment. A pass reads
+every pipeline the pass sets and its ID, with `*N` for the draws made with it, the scissors,
+fragment textures and every colour, depth and stencil attachment. Depth/stencil attachments
+also name their mip level, slice and depth plane; `z#ID` names the selected depth/stencil
+state. A pass reads
 
 ```
-#68/f80i+1#69/f115p/--+2#6a/f55p/-- R1170x2532/LS {fixed_frag_lph_cph} s0,0+1170x2532*4 …
+#68/f80i+1#69/f115p/--+2#6a/f55p/-- R1170x2532/LS {#70:fixed_frag_lph_cph} s0,0+1170x2532*4 …
 ```
 
 — colour 0 is object `#68`, pixel format 80, made from an IOSurface (`i`), loaded and
@@ -722,11 +726,14 @@ and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leve
 ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
 aliases). Other platforms and drivers keep the `HOST_COHERENT` requirement and copy fallback.
 
-For direct non-coherent imports, `EscapedCopies` needs no CPU copy. A command that
-can read through an address outside its bindings declares the block with
-`declare_read_block` for a flush before submission. A possible write uses `use_heap`
-and also invalidates the block on completion. Declaring a heap alone costs no cache
-maintenance. Bound buffers and textures still name their own ranges.
+For direct non-coherent imports and non-coherent Shared pool blocks, `EscapedCopies`
+needs no CPU copy. A command that can read through an address outside its bindings
+declares each escaped buffer's own range with `declare_buffer` for a flush before
+submission; a possible write also flushes and invalidates that range on completion.
+Overlapping ranges are merged without ordering alias hazards or creating an encoder.
+An escaped heap still declares its whole block with `declare_read_block` for reads or
+`use_heap` for possible writes. Declaring a heap alone costs no cache maintenance.
+Bound buffers and textures still name their own ranges.
 
 For coherence diagnostics, enable the library's timeline with
 `gpu-host --env REIMS_VGPU_TRACE=/absolute/writable/path` alongside the host's

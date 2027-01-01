@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 15:52:54 +0800
+Subject: [PATCH] :racehorse: Amortize Shared write-range compaction
+
+A power-of-two length can recur after each merge removes one duplicate.
+Alternating previously declared ranges then sorts the same union on every
+addition. Set the next threshold from twice the compacted union, with the
+existing 64-entry floor, so compaction is paid for by a batch of additions.
+
+Guard: deterministic tests bound compaction batches and retained entries,
+check the exact final union, and preserve coherence-trace provenance.
+The 512-addition negative control compacts 511 times; the fixed path uses 9.
+Conformance: unchanged; cache-maintenance ranges and their union are unchanged.
+
+Final validation: Rust syntax parsing and patch/source identity checks.
+The final revision still needs compiled and GPU/device-test validation;
+local builds are disabled at the user's request.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 93 +++++++++++++++++++-
+ 1 file changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index a92daa25b9d02a3f70ae867fafb495dc07b00b22..d1c372ce97814116a1d0feeb8c71ea58cdec1f9a 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -171,12 +171,13 @@ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+ }
+ 
+ /// The Shared memory a recording's commands may write, as they name it: a range named again
+-/// right after itself is held once, and the ranges are merged each time their count reaches a
+-/// power of two from 64, so a recording that names a few ranges over and over holds each about
+-/// once.
++/// right after itself is held once. The ranges merge at 64 entries or twice the previous union's
++/// count, whichever is larger, so a recording that names a few ranges over and over holds each
++/// about once and merges in batches.
+ #[derive(Default)]
+ pub(crate) struct Writes {
+     ranges: Vec<Range>,
++    merge_at: usize,
+ }
+ 
+ impl Writes {
+@@ -191,8 +192,9 @@ impl Writes {
+             return;
+         }
+         let len = self.ranges.len();
+-        if len >= 64 && len.is_power_of_two() {
++        if len >= self.merge_at.max(64) {
+             merge(&mut self.ranges);
++            self.merge_at = self.ranges.len().saturating_mul(2);
+         }
+         self.ranges.push(range);
+     }
+@@ -555,6 +557,89 @@ fn trace_settle(
+     );
+ }
+ 
++#[cfg(test)]
++mod write_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn repeated_touching_writes_stay_bounded_before_commit() {
++        let memory = vk::DeviceMemory::from_raw(1);
++        let mut writes = Writes::default();
++        for addition in 0..16384 {
++            writes.add(Range::widened(memory, addition % 2 * 64, 64, 128, 64));
++            assert!(writes.ranges.len() <= 64);
++        }
++        merge(&mut writes.ranges);
++        assert_eq!(
++            writes.ranges,
++            [Range::widened(memory, 0, 128, 128, 64).unwrap()]
++        );
++        #[cfg(feature = "coherence-trace")]
++        assert_eq!(
++            trace_counts(&writes.ranges),
++            [16384, 1048576, 16384, 1048576, 1, 128]
++        );
++    }
++
++    #[test]
++    fn alternating_earlier_writes_merge_in_batches_with_bounded_storage() {
++        for threshold in [64, 128, 512, 2048] {
++            let unique = threshold - 1;
++            let repetitions = threshold * 8;
++            let range = |slot: usize| {
++                Range::widened(
++                    vk::DeviceMemory::from_raw(1),
++                    slot as u64 * 128,
++                    64,
++                    threshold as u64 * 128,
++                    64,
++                )
++                .expect("a separated range")
++            };
++            let expected: Vec<_> = (0..unique).map(range).collect();
++            let mut writes = Writes::default();
++            for range in &expected {
++                writes.add(Some(*range));
++            }
++            let mut batches = 0;
++            for addition in 0..repetitions {
++                let before = writes.ranges.len();
++                writes.add(Some(range(addition % 2)));
++                if writes.ranges.len() <= before {
++                    batches += 1;
++                }
++                assert!(
++                    writes.ranges.len() <= 2 * unique,
++                    "{threshold}: retained ranges stay within twice the union"
++                );
++            }
++            println!("{threshold}: {batches} merge batches for {repetitions} added ranges");
++            assert!(
++                batches <= repetitions / unique + 2,
++                "{threshold}: {batches} merges for {repetitions} added ranges"
++            );
++            merge(&mut writes.ranges);
++            assert_eq!(writes.ranges, expected);
++            #[cfg(feature = "coherence-trace")]
++            {
++                let declarations = (unique + repetitions) as u64;
++                assert_eq!(
++                    trace_counts(&writes.ranges),
++                    [
++                        declarations,
++                        declarations * 64,
++                        declarations,
++                        declarations * 64,
++                        unique as u64,
++                        unique as u64 * 64,
++                    ]
++                );
++            }
++        }
++    }
++}
++
+ #[cfg(all(test, feature = "coherence-trace"))]
+ mod trace_tests {
+     use super::*;

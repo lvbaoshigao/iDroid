@@ -7,6 +7,9 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Escaped buffer ranges and retiring surface textures](escaped-buffer-ranges.md) — avoiding
+  whole-pool cache maintenance for individual GPU addresses, bounded range compaction and
+  finding a live IOSurface texture during destruction.
 - [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
   each pipeline create across GPU cache wipes and compiles them again in the background after
   a wipe, the narrower cache key, and how to measure

@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 15:52:54 +0800
+Subject: [PATCH] :racehorse: Index escaped resources by Arc identity
+
+Index live escape payloads by Arc data address instead of linearly searching
+the registry on every add and remove. Keep the vector for snapshot order and
+reference counts, and repair the moved entry's index after swap removal.
+Drop a removed payload outside the registry lock.
+
+Guard: identity, duplicate reference counts, shared registries, snapshot
+lifetime and bulk swap removal/re-registration have CPU regressions.
+Registration and removal have expected amortized constant lookup cost.
+
+Final validation: Rust syntax parsing and patch/source identity checks.
+The final revision still needs compiled and GPU/device-test validation;
+local builds are disabled at the user's request.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ .../src/core/platform/command.rs              | 126 ++++++++++++++++--
+ 1 file changed, 112 insertions(+), 14 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/command.rs b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+index c79f15985786ca08dd576affba60f65a9f31a7a4..defcca6f8e618c5a9d1611ba812e37b146352aca 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+@@ -1,6 +1,7 @@
+ //! Platform trait: `CommandQueue`, `CommandBuffer`: queue and command-buffer selectors.
+ 
+ use std::any::Any;
++use std::collections::HashMap;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+@@ -25,46 +26,69 @@ pub type EscapedCopy = Arc<dyn Any + Send + Sync>;
+ /// until the last of them goes; the list is the process's, so a use costs no pass over the copies
+ /// of others.
+ #[derive(Clone, Default)]
+-pub struct EscapedCopies(Arc<Mutex<Vec<(EscapedCopy, usize)>>>);
++pub struct EscapedCopies(Arc<Mutex<Escaped>>);
++
++#[derive(Default)]
++struct Escaped {
++    copies: Vec<(EscapedCopy, usize)>,
++    by_address: HashMap<usize, usize>,
++}
+ 
+ impl EscapedCopies {
+     /// One more escaped object over `copy`.
+     pub fn add(&self, copy: &EscapedCopy) {
+         let mut held = self.0.lock();
+-        match held.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
+-            Some((_, objects)) => *objects += 1,
+-            None => held.push((Arc::clone(copy), 1)),
++        let address = Arc::as_ptr(copy).addr();
++        match held.by_address.get(&address).copied() {
++            Some(at) => held.copies[at].1 += 1,
++            None => {
++                let at = held.copies.len();
++                held.copies.push((Arc::clone(copy), 1));
++                held.by_address.insert(address, at);
++            }
+         }
+     }
+ 
+     /// One escaped object over `copy` gone: the copy leaves with the last.
+     pub fn remove(&self, copy: &EscapedCopy) {
+         let mut held = self.0.lock();
+-        let Some(at) = held.iter().position(|(c, _)| Arc::ptr_eq(c, copy)) else {
++        let address = Arc::as_ptr(copy).addr();
++        let Some(&at) = held.by_address.get(&address) else {
+             return;
+         };
+-        let last = held.get_mut(at).is_some_and(|(_, objects)| {
+-            *objects -= 1;
+-            *objects == 0
+-        });
+-        if last {
+-            held.swap_remove(at);
++        let objects = &mut held.copies[at].1;
++        *objects -= 1;
++        if *objects != 0 {
++            return;
++        }
++        let removed = held.copies.swap_remove(at);
++        held.by_address.remove(&address);
++        if let Some((moved, _)) = held.copies.get(at) {
++            let moved_address = Arc::as_ptr(moved).addr();
++            held.by_address.insert(moved_address, at);
+         }
++        drop(held);
++        drop(removed);
+     }
+ 
+     /// How many copies are held.
+     pub fn len(&self) -> usize {
+-        self.0.lock().len()
++        self.0.lock().copies.len()
+     }
+ 
+     /// Whether none is.
+     pub fn is_empty(&self) -> bool {
+-        self.0.lock().is_empty()
++        self.0.lock().copies.is_empty()
+     }
+ 
+     /// The copies held now.
+     pub fn copies(&self) -> Vec<EscapedCopy> {
+-        self.0.lock().iter().map(|(c, _)| Arc::clone(c)).collect()
++        self.0
++            .lock()
++            .copies
++            .iter()
++            .map(|(copy, _)| Arc::clone(copy))
++            .collect()
+     }
+ }
+ 
+@@ -446,3 +470,77 @@ pub trait CommandBuffer<P: Platform>: Handle {
+         let _ = names;
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{EscapedCopies, EscapedCopy};
++    use std::sync::Arc;
++
++    #[test]
++    fn escaped_copies_count_objects_by_identity_until_the_last_remove() {
++        let escapes = EscapedCopies::default();
++        let shared = escapes.clone();
++        let first: EscapedCopy = Arc::new(7_u64);
++        let equal: EscapedCopy = Arc::new(7_u64);
++        let absent: EscapedCopy = Arc::new(7_u64);
++        let weak = Arc::downgrade(&first);
++        escapes.add(&first);
++        shared.add(&first);
++        escapes.add(&equal);
++        escapes.remove(&absent);
++        assert_eq!(shared.len(), 2);
++        let snapshot = shared.copies();
++        assert!(Arc::ptr_eq(&snapshot[0], &first));
++        assert!(Arc::ptr_eq(&snapshot[1], &equal));
++        shared.remove(&first);
++        assert_eq!(escapes.len(), 2);
++        escapes.remove(&first);
++        escapes.remove(&first);
++        assert_eq!(shared.len(), 1);
++        drop(first);
++        assert!(weak.upgrade().is_some());
++        drop(snapshot);
++        assert!(weak.upgrade().is_none());
++        escapes.remove(&equal);
++        assert!(shared.is_empty());
++    }
++
++    #[test]
++    fn escaped_copies_reindex_swapped_entries_and_readd_removed_payloads() {
++        let escapes = EscapedCopies::default();
++        let copies: Vec<EscapedCopy> = (0..512_u64)
++            .map(|value| -> EscapedCopy { Arc::new(value) })
++            .collect();
++        for copy in &copies {
++            escapes.add(copy);
++        }
++        escapes.remove(&copies[1]);
++        let snapshot = escapes.copies();
++        assert!(Arc::ptr_eq(&snapshot[1], copies.last().unwrap()));
++        assert_eq!(snapshot.len(), copies.len() - 1);
++        escapes.add(&copies[1]);
++        for copy in copies.iter().step_by(2) {
++            escapes.remove(copy);
++        }
++        assert_eq!(escapes.len(), 256);
++        assert!(escapes.copies().iter().all(|copy| {
++            copy.downcast_ref::<u64>()
++                .is_some_and(|value| value & 1 == 1)
++        }));
++        for copy in copies.iter().step_by(2) {
++            escapes.add(copy);
++        }
++        for copy in &copies {
++            escapes.add(copy);
++        }
++        for copy in copies.iter().rev() {
++            escapes.remove(copy);
++        }
++        assert_eq!(escapes.len(), copies.len());
++        for copy in &copies {
++            escapes.remove(copy);
++        }
++        assert!(escapes.is_empty());
++        assert!(escapes.copies().is_empty());
++    }
++}

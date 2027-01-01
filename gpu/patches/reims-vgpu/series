@@ -71,3 +71,7 @@ pool-compact-Shared-headroom-on-low-RAM-Android.patch
 rt_platform-expose-probed-linear-render-target-plane.patch
 decode-pass-verified-two-plane-exclusive-spans-only-.patch
 Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
+new-Track-Shared-coherence-flush-points.patch
+racehorse-Index-escaped-resources-by-Arc-identity.patch
+bug-Declare-escaped-buffers-without-their-parent-blo.patch
+bug-Present-the-newest-live-IOSurface-texture.patch

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 15:52:54 +0800
+Subject: [PATCH] :new: Track Shared coherence flush points
+
+Expose the runtime's reach, retire, event and staging flushed-byte counters
+through the existing diagnostic counts. Keep the total and per-point metrics
+separate so excess cache maintenance can be located without mistaking driver
+call wall time for CPU execution time.
+
+Guard: coherence_flush_points_partition_the_total_across_folds checks the
+partition and repeated metric folding.
+
+Final validation: Rust syntax parsing and patch/source identity checks.
+The final revision still needs compiled and GPU/device-test validation;
+local builds are disabled at the user's request.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ .../src/rt_platform/device.rs                 | 38 ++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index bb734ab074acd72877e60a82220a7cd2a9db670c..91e9b5292a55dd878fc693226264bd37b98a8c63 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -235,13 +235,17 @@ counts! {
+     // One each 5 s in which work was in flight and none of it completed: a stall that long, which
+     // on NVIDIA's driver may be a loss it tells nobody about.
+     "rt-loss-asks" loss_asks, degrades;
+-    // These seven stay 0 where the Shared memory type is host-coherent, as on every GPU this
++    // These stay 0 where the Shared memory type is host-coherent, as on every GPU this
+     // project's tests and boots run on.
+     // Wall clock time including driver waits.
+     "rt-shared-flush-ns" shared_flush_nanos;
+     "rt-shared-invalidate-ns" shared_invalidate_nanos;
+     "rt-shared-flushes" shared_flushes;
+     "rt-shared-flushed-bytes" shared_flushed_bytes;
++    "rt-shared-reach-flushed-bytes" shared_reach_flushed_bytes;
++    "rt-shared-retire-flushed-bytes" shared_retire_flushed_bytes;
++    "rt-shared-event-flushed-bytes" shared_event_flushed_bytes;
++    "rt-shared-staging-flushed-bytes" shared_staging_flushed_bytes;
+     "rt-shared-invalidates" shared_invalidates;
+     "rt-shared-invalidated-bytes" shared_invalidated_bytes;
+     "rt-shared-coherence-failures" shared_coherence_failures, degrades;
+@@ -3373,6 +3377,38 @@ mod tests {
+         assert_eq!(rises(counted(codes), before), [10_000, 13_000]);
+     }
+ 
++    #[test]
++    fn coherence_flush_points_partition_the_total_across_folds() {
++        let codes = [
++            "rt-shared-flushed-bytes",
++            "rt-shared-reach-flushed-bytes",
++            "rt-shared-retire-flushed-bytes",
++            "rt-shared-event-flushed-bytes",
++            "rt-shared-staging-flushed-bytes",
++        ];
++        let before = counted(codes);
++        let mut folded = Vec::new();
++        let mut metrics = rt::Metrics::default();
++        metrics.shared_reach_flushed_bytes = 4096;
++        metrics.shared_retire_flushed_bytes = 8192;
++        metrics.shared_event_flushed_bytes = 16384;
++        metrics.shared_staging_flushed_bytes = 32768;
++        metrics.shared_flushed_bytes = 61440;
++        fold(&mut folded, folded_counts(&metrics));
++        fold(&mut folded, folded_counts(&metrics));
++        assert_eq!(
++            rises(counted(codes), before),
++            [61440, 4096, 8192, 16384, 32768]
++        );
++        metrics.shared_reach_flushed_bytes += 65536;
++        metrics.shared_event_flushed_bytes += 131072;
++        metrics.shared_flushed_bytes += 196608;
++        fold(&mut folded, folded_counts(&metrics));
++        let counted = rises(counted(codes), before);
++        assert_eq!(counted, [258048, 69632, 8192, 147456, 32768]);
++        assert_eq!(counted[0], counted[1..].iter().sum::<u64>());
++    }
++
+     /// rt's maxima and its gauges go to the counts at their highest over the process's devices
+     /// ([`note_highest_metrics`], [`note_gauges`]): each counted by its rise over the highest a
+     /// look saw, never by the sum, so one that falls, or a second device's smaller one, leaves the

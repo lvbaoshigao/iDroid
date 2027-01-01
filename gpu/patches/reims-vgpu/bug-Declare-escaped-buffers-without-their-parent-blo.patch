@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvbaoshigao <434264329@qq.com>
+Date: Fri, 1 Jan 2027 15:52:54 +0800
+Subject: [PATCH] :bug: Declare escaped buffers without their parent blocks
+
+Escaped buffers in a non-coherent import or Shared pool previously declared
+the whole parent block. Keep a stable per-buffer payload and use the runtime
+range declaration instead, avoiding maintenance of unrelated pooled bytes.
+Retain whole-block declarations for escaped heaps and copied blocks, and skip
+individual buffers when their whole parent is already declared.
+
+Guard: authored regressions cover separated buffers, address-only reads and
+writes, overlapping aliases, surrounding bytes and whole-heap compatibility.
+The alias test retains real GPU work so an empty submission cannot hide the
+maintenance under test.
+
+Final validation: Rust syntax parsing and patch/source identity checks.
+The final revision still needs compiled and GPU/device-test validation;
+local builds are disabled at the user's request.
+
+Upstream-Status: Pending
+Signed-off-by: lvbaoshigao <434264329@qq.com>
+---
+ .../src/rt_platform/buffer.rs                 | 265 +++++++++++++++++-
+ .../src/rt_platform/command.rs                |   4 +-
+ .../src/rt_platform/copied.rs                 |  63 +++--
+ 3 files changed, 305 insertions(+), 27 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 1d926dc0a3ddbed34bf821ca991acec1266c6b3f..32a456d970e064e50442d50b696ad5a07f04bf2a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -653,10 +653,10 @@ pub struct RtBuffer {
+     /// `didModifyRange:` named and no commit that uses it took yet, its own, which go with it
+     /// (`super::copied`'s docs, "Named to a device copy"); `None` for any other.
+     pending: Option<Arc<super::copied::Pending>>,
+-    /// The direct non-coherent host-pointer import or non-coherent Shared pool block it lies over
+-    /// (`super::copied::EscapedImport`), declared to rt when a command may reach it by address.
++    /// Its own bytes over a non-coherent import or Shared pool block, declared to rt when a command
++    /// may reach them by address, without declaring the other buffers of its parent block.
+     /// `None` for any other.
+-    escaped_import: Option<Arc<super::copied::EscapedImport>>,
++    escaped_buffer: Option<Arc<super::copied::EscapedBuffer>>,
+     /// The guest's object id for it, which its release's entry in the device's history names
+     /// (`super::fault`).
+     named: super::fault::Named,
+@@ -687,7 +687,7 @@ impl RtBuffer {
+             deallocator: None,
+             exported: OnceLock::new(),
+             copied: None,
+-            escaped_import: None,
++            escaped_buffer: None,
+             pending: None,
+         }
+     }
+@@ -1723,9 +1723,12 @@ pub(super) fn buffer_of(
+                 rt.length(),
+             ))
+         });
+-    let escaped_import = super::copied::import_of(rt.block());
++    let escaped_buffer = copied
++        .is_none()
++        .then(|| super::copied::escaped_buffer(&rt))
++        .flatten();
+     let mut buffer = RtBuffer::over(device, OnceLock::from(rt), options);
+-    buffer.escaped_import = escaped_import;
++    buffer.escaped_buffer = escaped_buffer;
+     buffer.deallocator = deallocator;
+     buffer.copied = copied;
+     buffer.pending = pending;
+@@ -4087,13 +4090,13 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+         (self.device.known_blocks()).import_again(self.rt.get()?.block())
+     }
+ 
+-    /// The copy of host pages (`super::copied`) or non-coherent host-pointer import / Shared pool
+-    /// block (`super::copied::EscapedImport`) it lies over, where it lies over one.
++    /// The copy of host pages (`super::copied`) it lies over, or its own range of a non-coherent
++    /// host-pointer import or Shared pool block.
+     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
+         if let Some(copied) = self.copied.as_ref() {
+             return Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy);
+         }
+-        self.escaped_import
++        self.escaped_buffer
+             .as_ref()
+             .map(|import| Arc::clone(import) as crate::core::platform::command::EscapedCopy)
+     }
+@@ -11467,8 +11470,250 @@ mod tests {
+         drop(hold);
+         let _ = known.forget(block_id);
+     }
++    #[test]
++    fn escaped_pooled_buffers_declare_separated_ranges_without_the_parent_block_on_vulkan() {
++        use crate::core::platform::command::EscapedCopies;
++        use crate::core::platform::resource::Texture as _;
++
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().expect("an rt device");
++        let queue = device.new_command_queue().expect("a command queue");
++        let block = device
++            .rt()
++            .take_block(rt::MemoryClass::Shared, 65536)
++            .expect("a Shared block");
++        let import = super::super::copied::keep_import(&block);
++        let primary = device
++            .rt()
++            .new_buffer(block.id, 4096, 256, None)
++            .expect("a small buffer in the Shared block");
++        let primary = buffer(&device, primary, 0);
++        let secondary = device
++            .rt()
++            .new_buffer(block.id, 12288, 256, None)
++            .expect("a separated buffer in the Shared block");
++        let secondary = buffer(&device, secondary, 0);
++        let neighbor = device
++            .rt()
++            .new_buffer(block.id, 8192, 256, None)
++            .expect("an unrelated buffer in the Shared block");
++        let neighbor = buffer(&device, neighbor, 0);
++        let escaped = primary.escaped_copy().expect("the buffer's escape payload");
++        let again = primary.escaped_copy().expect("the same escape payload");
++        assert!(Arc::ptr_eq(&escaped, &again));
++        let escapes = EscapedCopies::default();
++        escapes.add(&escaped);
++        escapes.add(
++            &secondary
++                .escaped_copy()
++                .expect("the separated buffer's escape payload"),
++        );
++        let mapping = block.contents.expect("Shared mapping").as_ptr();
++        unsafe {
++            std::ptr::write_bytes(mapping.add(4032), 0x5a, 384);
++            std::ptr::write_bytes(neighbor.contents().as_ptr::<u8>(), 0x7c, 256);
++            primary.contents().as_ptr::<u32>().write(0x1234_0001);
++            secondary.contents().as_ptr::<u32>().write(0x0000_5678);
++        }
++        let (sum_args, argwrite) = unbound_pipelines(&device);
++        let addresses = [
++            primary.gpu_address().to_le_bytes(),
++            secondary.gpu_address().to_le_bytes(),
++        ]
++        .concat();
++        let arguments = private_bytes(&device, &queue, &addresses);
++        let output = device
++            .new_buffer_of_length(16, 0x20)
++            .expect("private output");
++        let before_read = device.rt().counters().metrics();
++        dispatch_sum_args_private(&queue, &sum_args, &arguments, &output, Some(&escapes));
++        let after_read = device.rt().counters().metrics();
++        let read_flush =
++            after_read.shared_reach_flushed_bytes - before_read.shared_reach_flushed_bytes;
++        if block.needs_coherence() {
++            assert!(
++                (512..4096).contains(&read_flush),
++                "{read_flush} bytes flushed"
++            );
++        } else {
++            assert_eq!(read_flush, 0);
++        }
++        assert_eq!(
++            after_read.shared_invalidated_bytes,
++            before_read.shared_invalidated_bytes
++        );
++        let readback = device.new_buffer_of_length(16, 0).expect("readback");
++        blit_and_wait(
++            &queue,
++            vec![BlitCmd::CopyBufferToBuffer {
++                source_buffer: Some(&output),
++                source_offset: 0,
++                destination_buffer: Some(&readback),
++                destination_offset: 0,
++                size: 4,
++            }],
++        );
++        assert_eq!(
++            u32::from_le_bytes(read(readback.contents(), 4).try_into().unwrap()),
++            0x1234_5679
++        );
++        let (written, write_args, target) = argwrite_private_setup(&platform, &device, &queue);
++        let before_write = device.rt().counters().metrics();
++        draw_argwrite_private(
++            &queue,
++            &argwrite,
++            &written,
++            &write_args,
++            &target,
++            Some(&escapes),
++        );
++        let after_write = device.rt().counters().metrics();
++        let write_flush =
++            after_write.shared_reach_flushed_bytes - before_write.shared_reach_flushed_bytes;
++        let invalidated =
++            after_write.shared_invalidated_bytes - before_write.shared_invalidated_bytes;
++        if block.needs_coherence() {
++            assert!(
++                (512..4096).contains(&write_flush),
++                "{write_flush} bytes flushed"
++            );
++            assert!(
++                (512..4096).contains(&invalidated),
++                "{invalidated} bytes invalidated"
++            );
++        } else {
++            assert_eq!((write_flush, invalidated), (0, 0));
++        }
++        assert_eq!(
++            after_write.shared_coherence_failures,
++            before_read.shared_coherence_failures
++        );
++        let descriptor = platform.texture_descriptor(&TextureDesc {
++            width: 1,
++            height: 1,
++            pixel_format: 70,
++            usage: 3,
++            resource_options: Some(0),
++            ..TextureDesc::default()
++        });
++        if primary.texture_lies_in_place(&descriptor, 0, 256) == Some(true) {
++            let texture = primary
++                .new_texture(&descriptor, 0, 256)
++                .expect("an in-place texture over the escaped buffer");
++            let texture_args =
++                private_bytes(&device, &queue, &texture.gpu_resource_id().to_le_bytes());
++            draw_argwrite_private(&queue, &argwrite, &texture, &texture_args, &target, None);
++            assert_eq!(read(primary.contents(), 4), [0xff, 0, 0xff, 0xff]);
++            unsafe { primary.contents().as_ptr::<u32>().write(0) };
++            let before_texture = device.rt().counters().metrics();
++            draw_argwrite_private(
++                &queue,
++                &argwrite,
++                &written,
++                &texture_args,
++                &target,
++                Some(&escapes),
++            );
++            let after_texture = device.rt().counters().metrics();
++            let invalidated =
++                after_texture.shared_invalidated_bytes - before_texture.shared_invalidated_bytes;
++            if block.needs_coherence() {
++                assert!((512..4096).contains(&invalidated));
++            } else {
++                assert_eq!(invalidated, 0);
++            }
++            assert_eq!(read(primary.contents(), 4), [0xff, 0, 0xff, 0xff]);
++        }
++        assert_eq!(read(neighbor.contents(), 256), [0x7c; 256]);
++        unsafe {
++            assert_eq!(
++                std::slice::from_raw_parts(mapping.add(4032), 64),
++                [0x5a; 64]
++            );
++            assert_eq!(
++                std::slice::from_raw_parts(mapping.add(4352), 64),
++                [0x5a; 64]
++            );
++        }
++        let id = block.id;
++        drop((
++            escaped, again, escapes, primary, secondary, neighbor, import,
++        ));
++        assert!(super::super::copied::import_of(id).is_none());
++    }
++
++    #[test]
++    fn escaped_pooled_aliases_maintain_only_their_merged_ranges_on_vulkan() {
++        use crate::core::platform::command::EscapedCopies;
++
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().expect("an rt device");
++        let queue = device.rt().new_command_queue(1).expect("a command queue");
++        let private = device
++            .new_buffer_of_length(4, 0x20)
++            .expect("a private buffer");
++        let block = device
++            .rt()
++            .take_block(rt::MemoryClass::Shared, 65536)
++            .expect("a Shared block");
++        let import = super::super::copied::keep_import(&block);
++        let mut buffers = Vec::new();
++        for _ in 0..512 {
++            let alias = device
++                .rt()
++                .new_buffer(block.id, 4096, 256, None)
++                .expect("an alias");
++            buffers.push(buffer(&device, alias, 0));
++        }
++        for (offset, length) in [(4160, 64), (4224, 256), (12288, 256)] {
++            let placed = device
++                .rt()
++                .new_buffer(block.id, offset, length, None)
++                .expect("a buffer");
++            buffers.push(buffer(&device, placed, 0));
++        }
++        let escapes = EscapedCopies::default();
++        for buffer in &buffers {
++            escapes.add(&buffer.escaped_copy().expect("the buffer's escape payload"));
++        }
++        for writes in [false, true] {
++            let used = super::super::copied::Used::default();
++            let escaped = used.escaped(&escapes, writes);
++            let commands = queue.command_buffer().expect("a command buffer");
++            let before = device.rt().counters().metrics();
++            super::super::copied::declare(&commands, &escaped, writes)
++                .expect("declare escaped ranges");
++            let mut blit = commands.blit_command_encoder().expect("a blit encoder");
++            blit.fill_buffer(private.rt(), 0..4, 0x5a)
++                .expect("a private fill");
++            blit.end_encoding();
++            commands.commit().expect("commit");
++            commands.wait_until_completed().expect("complete");
++            let after = device.rt().counters().metrics();
++            let flushed = after.shared_reach_flushed_bytes - before.shared_reach_flushed_bytes;
++            let invalidated = after.shared_invalidated_bytes - before.shared_invalidated_bytes;
++            if block.needs_coherence() {
++                assert!((640..4096).contains(&flushed), "{flushed} bytes flushed");
++                if writes {
++                    assert_eq!(invalidated, flushed);
++                } else {
++                    assert_eq!(invalidated, 0);
++                }
++            } else {
++                assert_eq!((flushed, invalidated), (0, 0));
++            }
++            assert_eq!(
++                after.shared_coherence_failures,
++                before.shared_coherence_failures
++            );
++        }
++        let id = block.id;
++        drop((escapes, buffers, import));
++        assert!(super::super::copied::import_of(id).is_none());
++    }
++
+     /// A pooled `MemoryClass::Shared` block registered in `KnownBlocks` on a non-coherent device
+-    /// is tracked as an `EscapedImport` so heaps and buffers placed over it are declared to rt on
++    /// is tracked as an `EscapedImport` so heaps placed over it are declared to rt on
+     /// address-only reads (`declare_read_block`) and possible writes (`use_heap`), preserving CPU
+     /// to GPU and GPU to CPU completion visibility and dropping cleanly when forgotten.
+     #[test]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 0054b7cac361e26662df00fa6d67d14e6d45c117..1a5a5187f49f437148085646ca5c933507bdc825 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -124,7 +124,9 @@
+ //!   take from it, when its commands may reach unbound memory (`rt::CommandBuffer::reads_unbound`
+ //!   or `writes_unbound`), declaring each escaped one to rt (`declare_read_block` when only
+ //!   `reads_unbound` holds, or `use_heap` in an encoder of rt's of its own with no dispatch when
+-//!   `writes_unbound` holds; `super::copied`'s docs, "Declared to rt"); before copying in,
++//!   `writes_unbound` holds). Escaped direct imports and Shared pool buffers use
++//!   `declare_buffer` for their own ranges, without an encoder or alias hazard declarations
++//!   (`super::copied`'s docs, "Declared to rt"); before copying in,
+ //!   `refine_writes` demotes copies whose block `rt.wrote_block` proves no command wrote to
+ //!   read-only when `!writes_unbound`. Its commit copies the CPU's writes into those before rt is
+ //!   handed the command buffer, and where a use of one can still write it its first completed
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index db6c1508f6566b494afc1fd6a75511c7e723031f..86a855e8286748ac82d77054ae079ba58ae52c13 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -145,7 +145,11 @@
+ //!   `declare_read_block` directly on the command buffer (flushed before submission on
+ //!   non-coherent Shared memory, with no completion flush or invalidate). One declaration a copy a
+ //!   commit that reaches unbound memory, on every device.
+-//!   - A declaration costs its block, not its copy. A copy's block is its own, the copy's length
++//!   Buffers over a direct import or Shared pool block declare their own ranges with rt's
++//!   `declare_buffer`, not the parent block: it keeps the buffers and records possible writes
++//!   without constructing an encoder or ordering aliases. rt merges overlapping coherence
++//!   ranges at commit. An escaped heap still declares its block whole.
++//!   - A copied-pages declaration costs its block, not its copy. A copy's block is its own, the copy's length
+ //!     rounded up to 64 KiB (rt's `take_block`; to the device's `bufferImageGranularity` where
+ //!     that is larger). Where the device's Shared memory type is not host-coherent, `use_heap`
+ //!     flushes the kept block whole before the submission and again before the completion, and
+@@ -377,9 +381,9 @@ pub const BASE_MOST_KIB_CODE: &str = "rt-copied-base-most-kib";
+ /// on the thread that runs the command buffers' completed handlers, the rest the commits'.
+ pub const MERGE_NS_CODE: &str = "rt-copied-writable-merge-ns";
+ 
+-/// The code whose count is the escaped copies the commits declared to rt ([`declare`]): one a
+-/// copy a commit that syncs it, declared as a read (rt's `declare_read_block`) or as a write
+-/// (rt's `use_heap`), the two counted together.
++/// The code whose count is the escaped resources the commits declared to rt ([`declare`]): copied
++/// blocks and imported heaps declared as a read (rt's `declare_read_block`) or possible write
++/// (rt's `use_heap`), and buffers' own ranges declared with rt's `declare_buffer`.
+ pub const DECLARATIONS_CODE: &str = "rt-copied-escaped-declarations";
+ 
+ /// The code whose count is the commits that declared an escaped copy to rt ([`declare`]), which
+@@ -465,6 +469,20 @@ pub(super) struct EscapedImport {
+     block: rt::Block,
+ }
+ 
++/// One escaped buffer's bytes inside an import, retained separately from the parent block.
++pub(super) struct EscapedBuffer {
++    buffer: rt::Buffer,
++    import: Arc<EscapedImport>,
++}
++
++/// The stable escape payload a buffer keeps where its parent block needs cache maintenance.
++pub(super) fn escaped_buffer(buffer: &rt::Buffer) -> Option<Arc<EscapedBuffer>> {
++    Some(Arc::new(EscapedBuffer {
++        import: import_of(buffer.block())?,
++        buffer: buffer.clone(),
++    }))
++}
++
+ impl EscapedImport {
+     /// The imported block's id.
+     pub(super) fn block_id(&self) -> rt::BlockId {
+@@ -1575,11 +1593,14 @@ impl Used {
+                     self.add(Some(&copied), writes);
+                     out.copies.push(copied);
+                 }
+-                Err(item) => {
+-                    if let Ok(import) = item.downcast::<EscapedImport>() {
+-                        out.imports.push(import);
++                Err(item) => match item.downcast::<EscapedImport>() {
++                    Ok(import) => out.imports.push(import),
++                    Err(item) => {
++                        if let Ok(buffer) = item.downcast::<EscapedBuffer>() {
++                            out.buffers.push(buffer);
++                        }
+                     }
+-                }
++                },
+             }
+         }
+         out
+@@ -1622,19 +1643,21 @@ fn refine_writes_with(
+     }
+ }
+ 
+-/// Escaped resources collected from a process's [`EscapedCopies`] at commit: CPU-copied blocks
+-/// (which also enter `Used` for copy-in/merge-back) and direct non-coherent host-pointer imports
+-/// (which need only `per-block` cache-maintenance declarations).
++/// Escaped resources collected from a process's [`EscapedCopies`] at commit: CPU-copied blocks,
++/// whole imported heaps and the individual buffers inside imported or Shared pool blocks.
+ #[derive(Default)]
+ pub(super) struct Escaped {
+     copies: Vec<Arc<Copied>>,
+     imports: Vec<Arc<EscapedImport>>,
++    buffers: Vec<Arc<EscapedBuffer>>,
+ }
+ 
+ /// Declares to rt each of `escaped`, the copies and imports a commit of `commands` syncs (the
+ /// module's docs, "Declared to rt"): when `writes` is true, rt's `use_heap` of each one's block in
+ /// a serial compute encoder with no dispatch; when false, rt's `declare_read_block` directly on
+-/// `commands` (flushed before submission, no completion invalidate). Then counted
++/// `commands` (flushed before submission, no completion invalidate). Escaped buffers whose parent
++/// block is not already declared name only their own ranges with rt's `declare_buffer`, without
++/// an encoder or alias hazard declarations. Then counted
+ /// ([`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`]). Nothing where none holds a block of rt's.
+ /// Err: rt's refusal of the encoder or of a declaration (a command buffer committed, an encoder
+ /// open), which refuses the commit as well.
+@@ -1649,21 +1672,29 @@ pub(super) fn declare(
+         .collect();
+     blocks.sort_unstable();
+     blocks.dedup();
+-    if blocks.is_empty() {
++    if blocks.is_empty() && escaped.buffers.is_empty() {
+         return Ok(());
+     }
+-    if writes {
++    if writes && !blocks.is_empty() {
+         let mut encoder = commands.compute_command_encoder(rt::DispatchType::Serial)?;
+         for &id in &blocks {
+             encoder.use_heap(id)?;
+         }
+         encoder.end_encoding();
+-    } else {
++    }
++    if !writes {
+         for &id in &blocks {
+             commands.declare_read_block(id)?;
+         }
+     }
+-    DECLARATIONS.count_by(blocks.len().to_u64());
++    let mut declarations = blocks.len();
++    for buffer in &escaped.buffers {
++        if blocks.binary_search(&buffer.import.block_id()).is_err() {
++            commands.declare_buffer(&buffer.buffer, writes)?;
++            declarations += 1;
++        }
++    }
++    DECLARATIONS.count_by(declarations.to_u64());
+     DECLARING_COMMITS.count();
+     Ok(())
+ }
