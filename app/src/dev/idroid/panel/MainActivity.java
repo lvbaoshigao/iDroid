@@ -1015,7 +1015,14 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        // The root monitor supplies the complete stream; ignore the original window events,
+        // including InputDispatcher's CANCEL when the monitor takes ownership of a gesture.
+        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) return true;
+        return dispatchGuestTouch(e);
+    }
+
+    private boolean dispatchGuestTouch(MotionEvent e) {
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -1193,19 +1200,11 @@ public class MainActivity extends Activity {
         return gestureBlocker != null && gestureBlocker.isBlocked();
     }
 
-    @Override
-    public boolean dispatchTouchEvent(MotionEvent event) {
-        // The root monitor sends one complete stream below; discard the original window stream,
-        // including InputDispatcher's CANCEL when the monitor takes ownership of the gesture.
-        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(event.getSource())) return true;
-        return super.dispatchTouchEvent(event);
-    }
-
     private void capturedTouch(MotionEvent event) {
         int[] location = new int[2];
         getWindow().getDecorView().getLocationOnScreen(location);
         event.offsetLocation(-location[0], -location[1]);
-        super.dispatchTouchEvent(event);
+        dispatchGuestTouch(event);
     }
 
     /** The panel in a container padded by the navigation bar or gesture room strips. */
