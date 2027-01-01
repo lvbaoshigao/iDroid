@@ -5,7 +5,10 @@ package dev.idroid.panel;
 /** One bracketed group is one panel outbox entry. */
 public final class VolumeKeysTest extends VolumeKeys {
     private boolean waiting;
+    private boolean screenshots = true;
     private String events = "";
+
+    @Override boolean screenshotChord() { return screenshots; }
 
     @Override void delay(boolean start) {
         if (waiting == start) throw new AssertionError("unexpected timer change");
@@ -89,6 +92,28 @@ public final class VolumeKeysTest extends VolumeKeys {
         expect("+U");
         lift(true);
         expect("-U");
+
+        screenshots = false;
+        for (boolean first : new boolean[]{true, false}) {
+            press(first);
+            press(!first);
+            lift(first);
+            lift(!first);
+            expect("");  // the recovery chord must not take a screenshot in iOS
+            press(first);
+            timeout();
+            press(!first);
+            lift(!first);
+            lift(first);
+            expect(first ? "+U-U" : "+D-D");  // release volume if the second key came late
+            press(first);
+            lift(first);
+            expect(first ? "[+U-U]" : "[+D-D]");  // single presses still adjust iOS volume
+            press(first);
+            timeout();
+            lift(first);
+            expect(first ? "+U-U" : "+D-D");  // holds still adjust iOS volume
+        }
     }
 
     public static void main(String[] args) { new VolumeKeysTest().test(); }

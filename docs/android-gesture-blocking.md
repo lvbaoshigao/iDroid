@@ -1,0 +1,100 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Root gesture capture
+
+On Android 10 and later, **Settings → Navigation and input → Disable Android full-screen
+gestures** is an optional, off-by-default control for iPhone guests on rooted devices. It
+hands the full-screen touch stream, including all four edges, to the existing Android view
+and iOS input path. The status bar, notification shade, Quick Settings, Home, Recents, Back
+and assistant gestures are disabled while that window owns input focus. A custom ROM's
+additional gestures still need verification on that ROM.
+
+The default shortcut is three two-button taps. Volume up alone and Volume down alone are
+also available, with an editable count. A single-key shortcut needs at least two presses;
+the two-button shortcut permits one. Changing from a one-tap chord to a single-key shortcut
+raises the count to two. Each press must be released within 300 ms, with at most 600 ms
+between release and the next press. For a chord the buttons must go down within 150 ms of
+each other and both be released within 300 ms of the first press. Holds, repeats, canceled
+presses, an incorrect volume key, focus loss and shortcut changes reset progress. Every
+completed short press replaces the Android Toast with the remaining count or the result.
+
+Single-key events still reach the iOS volume handler, including the release completing a
+shortcut; holds still adjust iOS volume. The two-button shortcut reserves iOS's screenshot
+chord. Settings explain that Android screenshots normally use Power and Volume down, and
+that custom ROMs can use another shortcut. Power-key behavior is unchanged.
+
+Restoring gestures with the shortcut leaves it armed for the current activity, so the same
+sequence disables them again. Turning the feature off explicitly in Settings disarms it.
+Only the enabled preference persists; recreating an activity while gestures are restored
+starts with gestures restored and the shortcut disarmed.
+
+## Google interfaces
+
+Ordinary immersive mode and gesture exclusion cannot hand every system gesture to an
+application. A separate, explicitly opted-in UID-0 process uses these Google interfaces:
+
+- [Immersive mode](https://developer.android.com/develop/ui/views/layout/immersive) and
+  [gesture navigation](https://developer.android.com/develop/ui/views/touch-and-input/gestures/gesturenav)
+  describe the ordinary application APIs and the limits of gesture exclusion.
+- [InputManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/input/InputManager.java),
+  [InputMonitor](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputMonitor.java),
+  [InputEventReceiver](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputEventReceiver.java)
+  and [InputDispatcher](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/dispatcher/InputDispatcher.cpp)
+  supply processed touch events and pointer ownership. The helper claims each pointer on
+  DOWN/POINTER_DOWN before a system gesture recognizer claims the gesture.
+- [StatusBarManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/app/StatusBarManager.java),
+  [IStatusBarService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/com/android/internal/statusbar/IStatusBarService.aidl)
+  and [StatusBarManagerService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/statusbar/StatusBarManagerService.java)
+  define per-user disable flags and the Binder token that owns them.
+
+Input API signatures are compiled from app/hidden-api/android/view; Android supplies their
+implementations. No AOSP implementation code is bundled.
+
+## Ownership and recovery
+
+GestureBlocker starts GestureBlockServer through su and app_process, with the installed
+APK as its class path, only while the enabled iOS activity has focus in full screen. The
+helper checks that its UID is zero. Private stdin/stdout pipes carry session commands,
+acknowledgments and MotionEvent parcels. Parcels stay on the same Android device, keeping
+its touch calibration, rotation, pointer IDs and history. Session numbers and helper
+identity reject stale events and late startup results. The app drops the original window
+touch/stylus stream and dispatches captured events through its normal view hierarchy once.
+Mouse and keyboard input keep their existing paths.
+
+The helper owns its input monitor and its own status-bar Binder token. It never writes a
+global setting, changes the navigation mode, acquires device ownership or modifies another
+caller's restrictions. Existing bar-spacing preferences are temporarily ignored. Screen
+pinning is mutually exclusive: enabling root capture clears automatic pinning and unpins
+this activity; manually pinning releases root capture.
+
+Focus loss, pausing, Settings, picture in picture, multiwindow or activity destruction
+closes the helper's pipe. Process death releases the monitor and status-bar token. An
+independent helper watchdog also exits if the app's main thread stops sending one-second
+heartbeats for about five seconds, or if a helper operation stalls for that long, including
+an event write blocked because the app stops consuming events. Refused root, unavailable
+interfaces, invalid frames or a dead helper restore
+navigation, clear the opt-in and report failure. The power menu remains available.
+
+## Validation
+
+GestureToggleKeysTest, GestureBlockProtocolTest and VolumeKeysTest cover minimum counts,
+rapid versus slow taps, holds with and without repeats, both chord orders, canceled and
+duplicate keys, focus cancellation, configuration changes, malformed frames and preserving
+guest volume behavior while reserving the selected screenshot chord.
+
+On each supported rooted device, also check:
+
+1. Root refusal leaves navigation usable. Other guest types, Android before 10 and devices
+   without su do not offer it (a saved enabled switch stays visible so it can be turned off).
+   Search finds its English and Chinese names.
+2. All four edges and bottom corners reach iOS's native navigation, Notification Center
+   and Control Center. Check multiple fingers, rotation and the floating quick-action button.
+3. Each shortcut counts in both directions; holds and ordinary taps still change volume.
+   A single-key shortcut rejects n=1, including after changing modes. Check the ROM's
+   screenshot combination and iOS screenshots with a single-key shortcut selected.
+4. Settings, permission dialogs, another app, the lock screen, picture in picture and split
+   screen restore Android navigation. Returning respects the saved opt-in.
+5. Killing the app or helper, or suspending the app beyond its lease, restores navigation
+   without persistent changes. Resuming must not leave guest touches or volume keys held.
+
+These are hidden interfaces that OEMs can change. Host tests and compilation alone do
+not establish compatibility with a particular ROM; the device checks are needed for that.

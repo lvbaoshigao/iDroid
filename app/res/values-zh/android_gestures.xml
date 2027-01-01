@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="android_gestures_title">禁止Android全面屏手势</string>
+    <string name="android_gestures_detail">需要 root 权限：iOS 全屏显示时，边缘滑动交给 iOS，禁止 Android 导航、状态栏、通知栏及快捷设置（控制中心）。离开 iOS 界面、打开设置或进入画中画时自动恢复 Android 操作，在 iOS 内也可用下面的音量键快捷方式恢复或禁用。</string>
+    <string name="android_gestures_shortcut">音量键快捷方式</string>
+    <string name="android_gestures_both">同时短按音量＋和音量－</string>
+    <string name="android_gestures_up">单独短按音量＋</string>
+    <string name="android_gestures_down">单独短按音量－</string>
+    <string name="android_gestures_count">连续短按次数</string>
+    <string name="android_gestures_count_value">%1$d 次</string>
+    <string name="android_gestures_count_hint">请输入至少为 %1$d 的整数。单键快捷方式至少需要按 2 次。</string>
+    <string name="android_gestures_shortcut_detail">只统计快速短按：每次须在 %1$d 毫秒内松开，下一次须在 %2$d 毫秒内开始；双键模式下，同时按下并松开两个音量键计为一次。普通单次按压和长按仍会调节 iOS 音量。</string>
+    <string name="android_gestures_screenshot">Android 截图通常为同时短按电源键和音量－，部分定制 ROM 可能使用不同的快捷键，请查看设备设置。</string>
+    <string name="android_gestures_screenshot_both">使用双音量键快捷方式期间，该组合会替代 iOS 截图组合键。Android 截图通常为同时短按电源键和音量－，部分定制 ROM 可能使用不同的快捷键，请查看设备设置。</string>
+    <string name="android_gestures_root_required">禁止 Android 全面屏手势需要 root 权限。</string>
+    <string name="android_gestures_failed">无法通过 root 接管系统手势，已恢复 Android 导航。</string>
+    <string name="android_gestures_restore_progress">再按 %1$d 次会恢复安卓手势导航</string>
+    <string name="android_gestures_block_progress">再按 %1$d 次会禁用安卓手势导航</string>
+    <string name="android_gestures_restored">已恢复安卓手势导航</string>
+    <string name="android_gestures_blocking">正在禁用安卓手势导航…</string>
+    <string name="android_gestures_blocked">已禁用安卓手势导航</string>
+</resources>

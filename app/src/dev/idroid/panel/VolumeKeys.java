@@ -12,6 +12,8 @@ abstract class VolumeKeys implements Runnable {
     abstract void key(int usage, boolean down);
     // One outbox entry. Negative usages release the key.
     abstract void chord(int... changes);
+    /** A configured two-volume-button navigation shortcut can reserve this chord. */
+    boolean screenshotChord() { return true; }
 
     private enum State { IDLE, PENDING, VOLUME, SCREENSHOT, DRAIN }
     private State state = State.IDLE;
@@ -34,6 +36,11 @@ abstract class VolumeKeys implements Runnable {
             }
             state = upHeld || downHeld ? State.DRAIN : State.IDLE;
         } else if (upHeld && downHeld) {
+            if (!screenshotChord()) {
+                if (state == State.VOLUME) key(up ? VOLUME_DOWN : VOLUME_UP, false);
+                state = State.DRAIN;
+                return;
+            }
             // A late second button can arrive after volume has started. Never leave
             // volume down held with power: iOS would show its emergency slider.
             if (state == State.VOLUME && !up) {

@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="android_gestures_title">Disable Android full-screen gestures</string>
+    <string name="android_gestures_detail">Requires root: while iOS is full screen, send edge swipes to iOS and block Android navigation, the status bar, notifications and Quick Settings. Android controls return when you leave iOS, open Settings or enter picture in picture; the volume shortcut below toggles them while you stay in iOS.</string>
+    <string name="android_gestures_shortcut">Volume shortcut</string>
+    <string name="android_gestures_both">Volume up and down together</string>
+    <string name="android_gestures_up">Volume up</string>
+    <string name="android_gestures_down">Volume down</string>
+    <string name="android_gestures_count">Number of short presses</string>
+    <string name="android_gestures_count_value">%1$d</string>
+    <string name="android_gestures_count_hint">Enter a whole number of at least %1$d. A single-key shortcut needs at least 2 presses.</string>
+    <string name="android_gestures_shortcut_detail">Only rapid short presses count: release each press within %1$d ms and start the next within %2$d ms; for a two-button press, press and release both together. Single presses and holds still adjust the iOS volume.</string>
+    <string name="android_gestures_screenshot">Android screenshots usually use a short press of Power and Volume down, but custom ROMs may use a different shortcut; check your device settings.</string>
+    <string name="android_gestures_screenshot_both">The two-volume-button shortcut replaces the iOS screenshot chord while it is active. Android screenshots usually use a short press of Power and Volume down, but custom ROMs may use a different shortcut; check your device settings.</string>
+    <string name="android_gestures_root_required">Root access is required to disable Android full-screen gestures.</string>
+    <string name="android_gestures_failed">Could not capture system gestures with root. Android navigation has been restored.</string>
+    <string name="android_gestures_restore_progress">Press %1$d more times to restore Android gesture navigation.</string>
+    <string name="android_gestures_block_progress">Press %1$d more times to disable Android gesture navigation.</string>
+    <string name="android_gestures_restored">Android gesture navigation restored.</string>
+    <string name="android_gestures_blocking">Disabling Android gesture navigation…</string>
+    <string name="android_gestures_blocked">Android gesture navigation disabled.</string>
+</resources>

@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -95,6 +96,7 @@ public class MainActivity extends Activity {
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
+    private GestureBlocker gestureBlocker;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -623,6 +625,13 @@ public class MainActivity extends Activity {
             root.addView(performance, overlayParams);
         }
         setContentView(root);
+        if (phone && Build.VERSION.SDK_INT >= 29) {
+            gestureBlocker = new GestureBlocker(this, () -> {
+                panel.cancelTouches();
+                applyImmersiveMode();
+                panel.refreshGestureExclusion();
+            }, this::capturedTouch);
+        }
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
@@ -981,6 +990,7 @@ public class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
+                if (gestureBlocker != null) gestureBlocker.volumeKey(e);
                 return true;
             // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
             case KeyEvent.KEYCODE_HEADSETHOOK:
@@ -1053,6 +1063,8 @@ public class MainActivity extends Activity {
     }
 
     private void inputFocus(boolean focused) {
+        if (gestureBlocker != null) gestureBlocker.focus(focused && resumed && hasWindowFocus()
+                && !isInMultiWindowMode() && !isInPictureInPictureMode());
         syncKeyCapture();
         if (watch || mac || link == null) return;
         if (tv && panel != null) panel.tvInputFocus(focused);
@@ -1087,11 +1099,13 @@ public class MainActivity extends Activity {
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
         return Device.current(c) == Device.PHONE
-                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
+                && (GestureBlocker.blocking()
+                    || !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true));
     }
 
     private boolean wantsScreenPin() {
         return Device.current(this) == Device.PHONE
+                && !GestureBlocker.enabled(this)
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
     }
 
@@ -1133,6 +1147,7 @@ public class MainActivity extends Activity {
             unpinIfPinned();
             return;
         }
+        if (GestureBlocker.enabled(this)) GestureBlocker.setEnabled(this, false);
         try {
             startLockTask();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
@@ -1150,7 +1165,7 @@ public class MainActivity extends Activity {
      * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
      */
     private boolean leavesRoomAtTop() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STATUS_ROOM, false);
     }
 
@@ -1159,7 +1174,7 @@ public class MainActivity extends Activity {
      * while keeping Android's navigation bar hidden (API 30+, phone, off by default).
      */
     private boolean leavesRoomAtBottom() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
                 && !keepsNavigationBar()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BOTTOM_ROOM, false);
     }
@@ -1170,8 +1185,27 @@ public class MainActivity extends Activity {
      * reveal Android's bar instead (three-button navigation, or gestures on some devices).
      */
     private boolean keepsNavigationBar() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return !androidGesturesBlocked() && Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
+    }
+
+    private boolean androidGesturesBlocked() {
+        return gestureBlocker != null && gestureBlocker.isBlocked();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        // The root monitor sends one complete stream below; discard the original window stream,
+        // including InputDispatcher's CANCEL when the monitor takes ownership of the gesture.
+        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(event.getSource())) return true;
+        return super.dispatchTouchEvent(event);
+    }
+
+    private void capturedTouch(MotionEvent event) {
+        int[] location = new int[2];
+        getWindow().getDecorView().getLocationOnScreen(location);
+        event.offsetLocation(-location[0], -location[1]);
+        super.dispatchTouchEvent(event);
     }
 
     /** The panel in a container padded by the navigation bar or gesture room strips. */
@@ -1507,6 +1541,8 @@ public class MainActivity extends Activity {
     @Override
     public void onMultiWindowModeChanged(boolean multi, Configuration config) {
         super.onMultiWindowModeChanged(multi, config);
+        if (gestureBlocker != null)
+            gestureBlocker.focus(resumed && hasWindowFocus() && !multi && !isInPictureInPictureMode());
         desktopArrived();
         if (panel != null) panel.windowModeChanged();
     }
@@ -1689,6 +1725,9 @@ public class MainActivity extends Activity {
     }
 
     private final VolumeKeys volumeKeys = new VolumeKeys() {
+        @Override boolean screenshotChord() {
+            return gestureBlocker == null || !gestureBlocker.reservesVolumeChord();
+        }
         @Override void delay(boolean start) {
             if (start) volumeHandler.postDelayed(this, CHORD_MS);
             else volumeHandler.removeCallbacks(this);
@@ -2239,6 +2278,7 @@ public class MainActivity extends Activity {
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
+        if (gestureBlocker != null) { gestureBlocker.stop(); gestureBlocker = null; }
         if (panel != null) panel.cancelGuestLock();
         if (linkRetiring) stopLink();
         if (phone) getSharedPreferences("panel", MODE_PRIVATE)

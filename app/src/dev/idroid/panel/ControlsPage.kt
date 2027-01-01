@@ -4,9 +4,11 @@ package dev.idroid.panel
 
 import android.content.Intent
 import android.os.Build
+import android.text.InputType
 import dev.idroid.panel.ui.ChoiceItem
 import dev.idroid.panel.ui.Item
 import dev.idroid.panel.ui.Option
+import dev.idroid.panel.ui.RowItem
 import dev.idroid.panel.ui.Section
 import dev.idroid.panel.ui.SwitchItem
 
@@ -14,6 +16,8 @@ import dev.idroid.panel.ui.SwitchItem
 internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
     override val title = R.string.settings_cat_controls
     override val available get() = device == Device.PHONE || device == Device.PAD || device == Device.MAC
+
+    override fun shown() { a.changed() }  // volume shortcuts can change the switch while Settings is away
 
     override fun sections(): List<Section> = when (device) {
         Device.PHONE -> phone()
@@ -42,6 +46,8 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
             ),
             footer = text(R.string.nav_button_detail),
         ))
+        if (Build.VERSION.SDK_INT >= 29 && (HostPrivilege.hasSuBinary() || GestureBlocker.enabled(a)))
+            addAll(androidGestures())
         // The bar and the strips that keep Android's gestures off the picture's edges.
         val bar = panel.getBoolean(MainActivity.NAV_BAR, false)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -59,7 +65,9 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
         }
         add(Section(listOf(
             switch(R.string.settings_right_edge_home, MainActivity.RIGHT_EDGE_HOME, unset = true, keywords = "返回 侧滑"),
-            switch(R.string.settings_pin_screen, MainActivity.PIN_SCREEN, keywords = "app pinning 固定应用"),
+            switch(R.string.settings_pin_screen, MainActivity.PIN_SCREEN, keywords = "app pinning 固定应用", then = {
+                if (panel.getBoolean(MainActivity.PIN_SCREEN, false)) GestureBlocker.setEnabled(a, false)
+            }),
         )))
         val pip = MainActivity.hasPip(a)
         if (pip) add(Section(
@@ -86,6 +94,63 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                 switch(R.string.companion_alarms, NativeAlarms.ENABLED, keywords = "clock watch 手表 闹钟"),
                 R.string.companion_alarms_detail,
             ))
+        }
+    }
+
+    private fun androidGestures(): List<Section> {
+        val mode = GestureBlocker.shortcut(a)
+        val labels = listOf(
+            text(R.string.android_gestures_both), text(R.string.android_gestures_up), text(R.string.android_gestures_down),
+        )
+        return listOf(
+            Section(
+                listOf(SwitchItem(
+                    text(R.string.android_gestures_title), GestureBlocker.enabled(a),
+                    "root immersive gesture navigation status bar notification shade quick settings 全面屏 手势 通知栏 控制中心",
+                ) { GestureBlocker.setEnabled(a, it); a.changed() }),
+                footer = text(R.string.android_gestures_detail),
+            ),
+            Section(
+                listOf(
+                    ChoiceItem(
+                        text(R.string.android_gestures_shortcut), labels[mode],
+                        { labels.map { Option(it) } }, mode,
+                        keywords = "exit volume 快捷键 退出 音量 恢复",
+                    ) { GestureBlocker.setShortcut(a, it); a.changed() },
+                    RowItem(
+                        text(R.string.android_gestures_count), value = text(R.string.android_gestures_count_value, GestureBlocker.count(a)),
+                        keywords = "n taps 次数 连按 短按", onClick = ::askGestureCount,
+                    ),
+                ),
+                footer = text(
+                    R.string.android_gestures_shortcut_detail,
+                    GestureToggleKeys.SHORT_PRESS_MS, GestureToggleKeys.GAP_MS,
+                ) + "\n\n" + text(if (mode == GestureToggleKeys.BOTH) R.string.android_gestures_screenshot_both
+                    else R.string.android_gestures_screenshot),
+            ),
+        )
+    }
+
+    private fun askGestureCount() {
+        val minimum = GestureToggleKeys.minimum(GestureBlocker.shortcut(a))
+        val field = Dialogs.field(a).apply {
+            setHint(R.string.android_gestures_count)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(GestureBlocker.count(a).toString())
+            selectAll()
+        }
+        val dialog = Dialogs.builder(a).setTitle(R.string.android_gestures_count)
+            .setMessage(text(R.string.android_gestures_count_hint, minimum)).setView(field)
+            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, null).show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
+            val count = field.text.toString().trim().toIntOrNull()
+            if (count == null || count < minimum) {
+                field.error = text(R.string.android_gestures_count_hint, minimum)
+                return@setOnClickListener
+            }
+            panel.edit().putInt(GestureBlocker.COUNT, count).apply()
+            a.changed()
+            dialog.dismiss()
         }
     }
 
