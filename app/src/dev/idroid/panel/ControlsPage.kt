@@ -99,9 +99,9 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
 
     private fun androidGestures(): List<Section> {
         val mode = GestureBlocker.shortcut(a)
-        val labels = listOf(
-            text(R.string.android_gestures_both), text(R.string.android_gestures_up), text(R.string.android_gestures_down),
-        )
+        val modes = listOf(GestureToggleKeys.UP, GestureToggleKeys.DOWN)
+        val labels = listOf(text(R.string.android_gestures_up), text(R.string.android_gestures_down))
+        val selected = modes.indexOf(mode)
         return listOf(
             Section(
                 listOf(SwitchItem(
@@ -113,20 +113,21 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
             Section(
                 listOf(
                     ChoiceItem(
-                        text(R.string.android_gestures_shortcut), labels[mode],
-                        { labels.map { Option(it) } }, mode,
+                        text(R.string.android_gestures_shortcut), labels[selected],
+                        { labels.map { Option(it) } }, selected,
                         keywords = "exit volume 快捷键 退出 音量 恢复",
-                    ) { GestureBlocker.setShortcut(a, it); a.changed() },
+                    ) { GestureBlocker.setShortcut(a, modes[it]); a.changed() },
+                ),
+                footer = text(R.string.android_gestures_screenshot),
+            ),
+            Section(
+                listOf(
                     RowItem(
                         text(R.string.android_gestures_count), value = text(R.string.android_gestures_count_value, GestureBlocker.count(a)),
                         keywords = "n taps 次数 连按 短按", onClick = ::askGestureCount,
                     ),
                 ),
-                footer = text(
-                    R.string.android_gestures_shortcut_detail,
-                    GestureToggleKeys.SHORT_PRESS_MS, GestureToggleKeys.GAP_MS,
-                ) + "\n\n" + text(if (mode == GestureToggleKeys.BOTH) R.string.android_gestures_screenshot_both
-                    else R.string.android_gestures_screenshot),
+                footer = text(R.string.android_gestures_shortcut_detail),
             ),
         )
     }

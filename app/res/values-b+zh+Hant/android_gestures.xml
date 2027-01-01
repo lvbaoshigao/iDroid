@@ -1,22 +1,20 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="android_gestures_title">禁止 Android 全螢幕手勢</string>
-    <string name="android_gestures_detail">需要 root 權限：iOS 全螢幕顯示時，邊緣滑動交給 iOS，禁止 Android 導覽、狀態列、通知列及快速設定（控制中心）。離開 iOS 畫面、開啟設定或進入子母畫面時自動恢復 Android 操作，在 iOS 內也可用下方的音量鍵快捷方式恢復或停用。</string>
+    <string name="android_gestures_detail">需 root，手勢交給 iOS</string>
     <string name="android_gestures_shortcut">音量鍵快捷方式</string>
-    <string name="android_gestures_both">同時短按音量＋和音量－</string>
     <string name="android_gestures_up">單獨短按音量＋</string>
     <string name="android_gestures_down">單獨短按音量－</string>
     <string name="android_gestures_count">連續短按次數</string>
     <string name="android_gestures_count_value">%1$d 次</string>
-    <string name="android_gestures_count_hint">請輸入至少為 %1$d 的整數。單鍵快捷方式至少需要按 2 次。</string>
-    <string name="android_gestures_shortcut_detail">只計算快速短按：每次須在 %1$d 毫秒內放開，下一次須在 %2$d 毫秒內開始；雙鍵模式下，同時按下並放開兩個音量鍵計為一次。一般單次按壓和長按仍會調節 iOS 音量。</string>
-    <string name="android_gestures_screenshot">Android 截圖通常為同時短按電源鍵和音量－，部分自訂 ROM 可能使用不同的快捷鍵，請查看裝置設定。</string>
-    <string name="android_gestures_screenshot_both">使用雙音量鍵快捷方式期間，此組合會取代 iOS 截圖組合鍵。Android 截圖通常為同時短按電源鍵和音量－，部分自訂 ROM 可能使用不同的快捷鍵，請查看裝置設定。</string>
-    <string name="android_gestures_root_required">禁止 Android 全螢幕手勢需要 root 權限。</string>
-    <string name="android_gestures_failed">無法透過 root 接管系統手勢，已恢復 Android 導覽。</string>
-    <string name="android_gestures_restore_progress">再按 %1$d 次會恢復 Android 手勢導覽</string>
-    <string name="android_gestures_block_progress">再按 %1$d 次會停用 Android 手勢導覽</string>
-    <string name="android_gestures_restored">已恢復 Android 手勢導覽</string>
-    <string name="android_gestures_blocking">正在停用 Android 手勢導覽…</string>
-    <string name="android_gestures_blocked">已停用 Android 手勢導覽</string>
+    <string name="android_gestures_count_hint">請輸入至少 %1$d 次</string>
+    <string name="android_gestures_shortcut_detail">快按切換，長按仍調音量</string>
+    <string name="android_gestures_screenshot">截圖電源＋音量－，ROM或不同</string>
+    <string name="android_gestures_root_required">需要 root 權限</string>
+    <string name="android_gestures_failed">接管失敗，已恢復安卓導覽</string>
+    <string name="android_gestures_restore_progress">再按 %1$d 次恢復安卓手勢</string>
+    <string name="android_gestures_block_progress">再按 %1$d 次停用安卓手勢</string>
+    <string name="android_gestures_restored">已恢復安卓手勢導覽</string>
+    <string name="android_gestures_blocking">正在停用安卓手勢導覽…</string>
+    <string name="android_gestures_blocked">已停用安卓手勢導覽</string>
 </resources>

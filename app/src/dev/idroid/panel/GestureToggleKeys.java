@@ -4,22 +4,25 @@ package dev.idroid.panel;
 
 /** Counts completed, rapid short presses, independently of the guest's volume key events. */
 final class GestureToggleKeys {
-    static final int BOTH = 0, UP = 1, DOWN = 2;
-    static final int SHORT_PRESS_MS = 300, GAP_MS = 600, CHORD_MS = 150;
+    // Keep the saved single-key values; the removed two-button mode (0) becomes Volume Down.
+    static final int UP = 1, DOWN = 2;
+    static final int SHORT_PRESS_MS = 300, GAP_MS = 600;
     static final int DEFAULT_COUNT = 3;
 
-    private int mode = BOTH, target = DEFAULT_COUNT, count;
+    private int mode = DOWN, target = DEFAULT_COUNT, count;
     private boolean upHeld, downHeld, candidate, invalid;
     private long started, lastRelease = -1;
 
-    static int minimum(int mode) { return mode == BOTH ? 1 : 2; }
+    static int mode(int saved) { return saved == UP ? UP : DOWN; }
+
+    static int minimum(int mode) { return 2; }
 
     static int clampCount(int mode, int count) {
         return Math.max(minimum(mode), count);
     }
 
     void configure(int mode, int target) {
-        if (mode < BOTH || mode > DOWN) mode = BOTH;
+        mode = mode(mode);
         target = clampCount(mode, target);
         if (this.mode == mode && this.target == target) return;
         this.mode = mode;
@@ -43,9 +46,6 @@ final class GestureToggleKeys {
                 started = time;
                 invalid = repeat || canceled;
                 candidate = mode == (up ? UP : DOWN);
-            } else if (mode == BOTH) {
-                candidate = time >= started && time - started <= CHORD_MS;
-                if (!candidate) invalid = true;
             } else {
                 invalid = true;  // a chord is never a single-key shortcut
             }

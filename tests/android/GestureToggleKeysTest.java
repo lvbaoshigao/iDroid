@@ -67,30 +67,15 @@ public final class GestureToggleKeysTest {
             tap(up, 0);
         }
 
-        keys.configure(GestureToggleKeys.BOTH, 3);
-        tap(true, -1);
-        tap(false, -1);
-        chord(true, 2);
-        chord(false, 1);
-        chord(true, 0);
-
-        chord(false, 2);
-        event(true, true, time, false, false, -1);
-        event(false, true, time + GestureToggleKeys.CHORD_MS + 1, false, false, -1);
-        event(true, false, time + 170, false, false, -1);
-        event(false, false, time + 190, false, false, -1);
-        time += 250;
-        chord(true, 2);  // widely staggered keys reset the sequence
-
-        event(true, true, time, false, false, -1);
-        event(false, true, time + 20, false, false, -1);
-        event(true, false, time + 80, false, false, -1);
-        event(false, false, time + 500, false, false, -1);  // both must be released promptly
-        time += 650;
-        chord(false, 2);
-
-        keys.configure(GestureToggleKeys.BOTH, 1);
-        chord(true, 0);  // a two-button chord can use n=1
+        keys.configure(0, 1);  // the removed two-button setting migrates to Volume Down, at least twice
+        tap(false, 1);
+        chord(true, -1);
+        tap(false, 1);
+        tap(false, 0);
+        if (GestureToggleKeys.mode(0) != GestureToggleKeys.DOWN
+                || GestureToggleKeys.mode(-1) != GestureToggleKeys.DOWN
+                || GestureToggleKeys.mode(GestureToggleKeys.UP) != GestureToggleKeys.UP)
+            throw new AssertionError("invalid saved shortcut migration");
 
         keys.configure(GestureToggleKeys.UP, 2);
         tap(true, 1);
@@ -112,7 +97,7 @@ public final class GestureToggleKeysTest {
         event(true, true, time, false, false, -1);  // exact gap and duration limits are included
         event(true, false, time + GestureToggleKeys.SHORT_PRESS_MS, false, false, 0);
 
-        if (GestureToggleKeys.clampCount(GestureToggleKeys.BOTH, 0) != 1
+        if (GestureToggleKeys.clampCount(0, 0) != 2
                 || GestureToggleKeys.clampCount(GestureToggleKeys.UP, -3) != 2
                 || GestureToggleKeys.clampCount(GestureToggleKeys.DOWN, 1000) != 1000)
             throw new AssertionError("invalid count constraints");

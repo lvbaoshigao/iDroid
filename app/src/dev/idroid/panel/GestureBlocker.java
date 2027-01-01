@@ -63,8 +63,7 @@ final class GestureBlocker {
     static boolean enabled(Context c) { return prefs(c).getBoolean(ENABLED, false); }
 
     static int shortcut(Context c) {
-        int mode = prefs(c).getInt(SHORTCUT, GestureToggleKeys.BOTH);
-        return mode >= GestureToggleKeys.BOTH && mode <= GestureToggleKeys.DOWN ? mode : GestureToggleKeys.BOTH;
+        return GestureToggleKeys.mode(prefs(c).getInt(SHORTCUT, GestureToggleKeys.DOWN));
     }
 
     static int count(Context c) {
@@ -72,7 +71,7 @@ final class GestureBlocker {
     }
 
     static void setShortcut(Context c, int mode) {
-        if (mode < GestureToggleKeys.BOTH || mode > GestureToggleKeys.DOWN) return;
+        if (mode != GestureToggleKeys.UP && mode != GestureToggleKeys.DOWN) return;
         prefs(c).edit().putInt(SHORTCUT, mode).putInt(COUNT,
                 GestureToggleKeys.clampCount(mode, count(c))).apply();
     }
@@ -99,9 +98,6 @@ final class GestureBlocker {
     }
 
     boolean isBlocked() { return blocked; }
-
-    /** Only the selected two-button shortcut reserves iOS's usual screenshot chord. */
-    boolean reservesVolumeChord() { return focused && armed && shortcut(activity) == GestureToggleKeys.BOTH; }
 
     void volumeKey(KeyEvent e) {
         if (!focused || !armed || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP)) return;

@@ -8,18 +8,17 @@ and iOS input path. The status bar, notification shade, Quick Settings, Home, Re
 and assistant gestures are disabled while that window owns input focus. A custom ROM's
 additional gestures still need verification on that ROM.
 
-The default shortcut is three two-button taps. Volume up alone and Volume down alone are
-also available, with an editable count. A single-key shortcut needs at least two presses;
-the two-button shortcut permits one. Changing from a one-tap chord to a single-key shortcut
-raises the count to two. Each press must be released within 300 ms, with at most 600 ms
-between release and the next press. For a chord the buttons must go down within 150 ms of
-each other and both be released within 300 ms of the first press. Holds, repeats, canceled
+The default shortcut is three Volume down taps. Volume up alone is also available, with an
+editable count of at least two. The former two-button shortcut is removed because OEM log
+capture shortcuts can intercept it before the app sees either key. Saved two-button choices
+now select Volume down and counts below two become two. Each press must be released within
+300 ms, with at most 600 ms between release and the next press. Holds, repeats, canceled
 presses, an incorrect volume key, focus loss and shortcut changes reset progress. Every
 completed short press replaces the Android Toast with the remaining count or the result.
 
 Single-key events still reach the iOS volume handler, including the release completing a
-shortcut; holds still adjust iOS volume. The two-button shortcut reserves iOS's screenshot
-chord. Settings explain that Android screenshots normally use Power and Volume down, and
+shortcut; holds still adjust iOS volume. The existing iOS screenshot chord stays available.
+Settings explain that Android screenshots normally use Power and Volume down, and
 that custom ROMs can use another shortcut. Power-key behavior is unchanged.
 
 Restoring gestures with the shortcut leaves it armed for the current activity, so the same
@@ -35,6 +34,13 @@ application. A separate, explicitly opted-in UID-0 process uses these Google int
 - [Immersive mode](https://developer.android.com/develop/ui/views/layout/immersive) and
   [gesture navigation](https://developer.android.com/develop/ui/views/touch-and-input/gestures/gesturenav)
   describe the ordinary application APIs and the limits of gesture exclusion.
+- [WindowInsetsController](https://developer.android.com/reference/android/view/WindowInsetsController#controlWindowInsetsAnimation(int,long,android.view.animation.Interpolator,android.os.CancellationSignal,android.view.WindowInsetsAnimationControlListener))
+  controls the status and navigation bar surfaces on Android 11 and later. GestureSystemBars
+  holds them at hidden insets with zero alpha; the app temporarily clears bar colors,
+  dividers and contrast scrims. DisplayPolicy's separate edge-swipe observer can otherwise
+  reveal a bar background even after InputMonitor takes its touch stream. Revoked surfaces
+  are hidden and requested again; rejected requests wait for controllability or another
+  touch. Releasing capture restores colors, contrast, window flags and bar behavior.
 - [InputManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/input/InputManager.java),
   [InputMonitor](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputMonitor.java),
   [InputEventReceiver](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputEventReceiver.java)
@@ -77,9 +83,11 @@ navigation, clear the opt-in and report failure. The power menu remains availabl
 ## Validation
 
 GestureToggleKeysTest, GestureBlockProtocolTest and VolumeKeysTest cover minimum counts,
-rapid versus slow taps, holds with and without repeats, both chord orders, canceled and
-duplicate keys, focus cancellation, configuration changes, malformed frames and preserving
-guest volume behavior while reserving the selected screenshot chord.
+legacy shortcut migration, rapid versus slow taps, holds with and without repeats, rejected
+chords, canceled and duplicate keys, focus cancellation, configuration changes, malformed
+frames and preserving guest volume and screenshots. test_gesture_system_bars.py compiles
+the surface owner and replays control loss, release, stale callbacks and the Android 10
+fallback. It also enforces the short Chinese setting descriptions.
 
 On each supported rooted device, also check:
 
@@ -89,8 +97,9 @@ On each supported rooted device, also check:
 2. All four edges and bottom corners reach iOS's native navigation, Notification Center
    and Control Center. Check multiple fingers, rotation and the floating quick-action button.
 3. Each shortcut counts in both directions; holds and ordinary taps still change volume.
-   A single-key shortcut rejects n=1, including after changing modes. Check the ROM's
-   screenshot combination and iOS screenshots with a single-key shortcut selected.
+   Both shortcuts reject n=1, including after changing modes or loading a removed two-button
+   setting. Check the ROM's screenshot combination and iOS screenshots.
+   Repeated top/bottom swipes must not reveal a bar background or intercept iOS's gesture.
 4. Settings, permission dialogs, another app, the lock screen, picture in picture and split
    screen restore Android navigation. Returning respects the saved opt-in.
 5. Killing the app or helper, or suspending the app beyond its lease, restores navigation

@@ -97,6 +97,7 @@ public class MainActivity extends Activity {
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
     private GestureBlocker gestureBlocker;
+    private GestureSystemBars gestureSystemBars;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -626,8 +627,10 @@ public class MainActivity extends Activity {
         }
         setContentView(root);
         if (phone && Build.VERSION.SDK_INT >= 29) {
+            gestureSystemBars = new GestureSystemBars(getWindow());
             gestureBlocker = new GestureBlocker(this, () -> {
                 panel.cancelTouches();
+                gestureSystemBars.setBlocked(androidGesturesBlocked());
                 applyImmersiveMode();
                 panel.refreshGestureExclusion();
             }, this::capturedTouch);
@@ -1201,6 +1204,8 @@ public class MainActivity extends Activity {
     }
 
     private void capturedTouch(MotionEvent event) {
+        if (gestureSystemBars != null && (event.getActionMasked() == MotionEvent.ACTION_DOWN
+                || event.getActionMasked() == MotionEvent.ACTION_UP)) gestureSystemBars.keepHidden();
         int[] location = new int[2];
         getWindow().getDecorView().getLocationOnScreen(location);
         event.offsetLocation(-location[0], -location[1]);
@@ -1247,7 +1252,10 @@ public class MainActivity extends Activity {
     private void installImmersiveInsetsListener() {
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (hasWindowFocus() && !isInMultiWindowMode()
+            if (androidGesturesBlocked()) {
+                v.removeCallbacks(reapplyImmersive);
+                gestureSystemBars.keepHidden();
+            } else if (hasWindowFocus() && !isInMultiWindowMode()
                     && (insets.isVisible(WindowInsets.Type.statusBars())
                         || (!keepsNavigationBar() && insets.isVisible(WindowInsets.Type.navigationBars())))
                     && !insets.isVisible(WindowInsets.Type.ime())) {
@@ -1284,10 +1292,14 @@ public class MainActivity extends Activity {
     private void applyImmersiveApi30() {
         WindowInsetsController c = getWindow().getInsetsController();
         if (c == null) return;
-        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         int hide = hiddenBars();
-        c.hide(hide);
-        if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
+        if (androidGesturesBlocked()) {
+            gestureSystemBars.keepHidden();
+        } else {
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(hide);
+            if (hide != WindowInsets.Type.systemBars()) c.show(WindowInsets.Type.navigationBars());
+        }
         boolean room = leavesRoomAtTop();
         boolean bottomRoom = leavesRoomAtBottom();
         if (hide != shownBarsApplied || room != topRoomApplied || bottomRoom != bottomRoomApplied) {  // a setting changed: the padding follows
@@ -1724,9 +1736,6 @@ public class MainActivity extends Activity {
     }
 
     private final VolumeKeys volumeKeys = new VolumeKeys() {
-        @Override boolean screenshotChord() {
-            return gestureBlocker == null || !gestureBlocker.reservesVolumeChord();
-        }
         @Override void delay(boolean start) {
             if (start) volumeHandler.postDelayed(this, CHORD_MS);
             else volumeHandler.removeCallbacks(this);
@@ -2278,6 +2287,7 @@ public class MainActivity extends Activity {
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
         if (gestureBlocker != null) { gestureBlocker.stop(); gestureBlocker = null; }
+        if (gestureSystemBars != null) { gestureSystemBars.setBlocked(false); gestureSystemBars = null; }
         if (panel != null) panel.cancelGuestLock();
         if (linkRetiring) stopLink();
         if (phone) getSharedPreferences("panel", MODE_PRIVATE)
