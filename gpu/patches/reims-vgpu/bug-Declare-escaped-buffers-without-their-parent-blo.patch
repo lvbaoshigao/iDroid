@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lvbaoshigao <434264329@qq.com>
 Date: Fri, 1 Jan 2027 15:52:54 +0800
-Subject: [PATCH] :bug: Declare escaped buffers without their parent blocks
+Subject: [PATCH] bug: Declare escaped buffers without their parent blocks
 
 Escaped buffers in a non-coherent import or Shared pool previously declared
 the whole parent block. Keep a stable per-buffer payload and use the runtime

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lvbaoshigao <434264329@qq.com>
 Date: Fri, 1 Jan 2027 15:52:54 +0800
-Subject: [PATCH] :new: Track Shared coherence flush points
+Subject: [PATCH] new: Track Shared coherence flush points
 
 Expose the runtime's reach, retire, event and staging flushed-byte counters
 through the existing diagnostic counts. Keep the total and per-point metrics
