@@ -2,6 +2,7 @@
 <resources>
     <string name="android_gestures_title">Disable Android full-screen gestures</string>
     <string name="android_gestures_detail">Requires root; send edge swipes to iOS.</string>
+    <string name="android_gestures_conflict">Turn off gesture capture to change these.</string>
     <string name="android_gestures_shortcut">Volume shortcut</string>
     <string name="android_gestures_up">Volume up</string>
     <string name="android_gestures_down">Volume down</string>

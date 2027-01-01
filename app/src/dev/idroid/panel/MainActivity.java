@@ -1157,7 +1157,11 @@ public class MainActivity extends Activity {
             unpinIfPinned();
             return;
         }
-        if (GestureBlocker.enabled(this)) GestureBlocker.setEnabled(this, false);
+        if (GestureBlocker.enabled(this)) {
+            android.widget.Toast.makeText(this, R.string.android_gestures_conflict,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
         try {
             startLockTask();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {

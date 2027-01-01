@@ -15,6 +15,8 @@ now select Volume down and counts below two become two. Each press must be relea
 300 ms, with at most 600 ms between release and the next press. Holds, repeats, canceled
 presses, an incorrect volume key, focus loss and shortcut changes reset progress. Every
 completed short press replaces the Android Toast with the remaining count or the result.
+The shortcut and tap-count controls share a card and are editable only while the main
+switch is on. Their menu and dialog also recheck that switch before saving a change.
 
 Single-key events still reach the iOS volume handler, including the release completing a
 shortcut; holds still adjust iOS volume. The existing iOS screenshot chord stays available.
@@ -40,7 +42,12 @@ application. A separate, explicitly opted-in UID-0 process uses these Google int
   dividers and contrast scrims. DisplayPolicy's separate edge-swipe observer can otherwise
   reveal a bar background even after InputMonitor takes its touch stream. Revoked surfaces
   are hidden and requested again; rejected requests wait for controllability or another
-  touch. Releasing capture restores colors, contrast, window flags and bar behavior.
+  touch. Insets callbacks only queue coalesced work on the decor view: hiding, requesting,
+  updating or releasing a controller on the cancellation stack can reenter the framework.
+  On the tested phone, hiding there threw an IllegalStateException and killed the activity.
+  Release checks whether a controller is still ready; stopped sessions and stale callbacks
+  cannot request new control. Releasing capture restores colors, contrast, window flags and
+  bar behavior.
 - [InputManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/input/InputManager.java),
   [InputMonitor](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputMonitor.java),
   [InputEventReceiver](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputEventReceiver.java)
@@ -68,9 +75,11 @@ Mouse and keyboard input keep their existing paths.
 
 The helper owns its input monitor and its own status-bar Binder token. It never writes a
 global setting, changes the navigation mode, acquires device ownership or modifies another
-caller's restrictions. Existing bar-spacing preferences are temporarily ignored. Screen
-pinning is mutually exclusive: enabling root capture clears automatic pinning and unpins
-this activity; manually pinning releases root capture.
+caller's restrictions. While the main switch is on, the Android navigation bar, top/bottom
+spacing, right-edge Home and screen-pinning settings are disabled and shown as off. Their
+ordinary saved preferences are preserved. Screen pinning is mutually exclusive: root
+capture unpins this activity, hides the pinning quick action and rejects a stale pin action
+without changing the capture switch.
 
 Focus loss, pausing, Settings, picture in picture, multiwindow or activity destruction
 closes the helper's pipe. Process death releases the monitor and status-bar token. An
@@ -86,8 +95,10 @@ GestureToggleKeysTest, GestureBlockProtocolTest and VolumeKeysTest cover minimum
 legacy shortcut migration, rapid versus slow taps, holds with and without repeats, rejected
 chords, canceled and duplicate keys, focus cancellation, configuration changes, malformed
 frames and preserving guest volume and screenshots. test_gesture_system_bars.py compiles
-the surface owner and replays control loss, release, stale callbacks and the Android 10
-fallback. It also enforces the short Chinese setting descriptions.
+the surface owner and rejects insets mutations inside simulated framework callbacks. It
+replays coalesced control loss, rejection without a retry loop, deferred release, stop before
+readiness, rapid restarts, stale callbacks and the Android 10 fallback. It also enforces the
+short Chinese setting descriptions.
 
 On each supported rooted device, also check:
 
@@ -100,8 +111,12 @@ On each supported rooted device, also check:
    Both shortcuts reject n=1, including after changing modes or loading a removed two-button
    setting. Check the ROM's screenshot combination and iOS screenshots.
    Repeated top/bottom swipes must not reveal a bar background or intercept iOS's gesture.
+   Check iOS's own Home indicator separately from the Android navigation bar, which capture
+   intentionally hides. Repeated Control Center and Home swipes must not crash the app.
 4. Settings, permission dialogs, another app, the lock screen, picture in picture and split
    screen restore Android navigation. Returning respects the saved opt-in.
+   The shortcut and count rows are disabled with the main switch off. With it on, conflicting
+   navigation settings are disabled; switching it off restores their saved values.
 5. Killing the app or helper, or suspending the app beyond its lease, restores navigation
    without persistent changes. Resuming must not leave guest touches or volume keys held.
 

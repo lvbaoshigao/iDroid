@@ -2,6 +2,7 @@
 <resources>
     <string name="android_gestures_title">禁止Android全面屏手势</string>
     <string name="android_gestures_detail">需 root，手势交给 iOS</string>
+    <string name="android_gestures_conflict">请先关闭手势接管</string>
     <string name="android_gestures_shortcut">音量键快捷方式</string>
     <string name="android_gestures_up">单独短按音量＋</string>
     <string name="android_gestures_down">单独短按音量－</string>

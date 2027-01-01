@@ -75,7 +75,9 @@ final class GestureSystemBars {
         private final int behavior;
         private Capture capture;
         private boolean active = true;
-        private final Runnable retry = this::pin;
+        private boolean queued, requesting, rejected;
+        private int controllableTypes;
+        private final Runnable retry = this::pinNow;
 
         Control(Window window) {
             insets = window.getInsetsController();
@@ -86,72 +88,104 @@ final class GestureSystemBars {
         void start() {
             if (insets == null) return;
             insets.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_DEFAULT);
-            insets.hide(bars());
             insets.addOnControllableInsetsChangedListener(controllable);
             pin();
         }
 
         void stop() {
             active = false;
-            decor.removeCallbacks(retry);
+            clearPending();
             if (insets != null) insets.removeOnControllableInsetsChangedListener(controllable);
             Capture old = capture;
             capture = null;
-            if (old != null) {
-                if (old.controller != null && old.controller.isReady()) old.controller.finish(false);
-                old.cancellation.cancel();
-            }
+            if (old != null) old.release();
             if (insets != null) insets.setSystemBarsBehavior(behavior);
         }
 
         private static int bars() { return WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars(); }
 
         void pin() {
+            // InsetsController can notify us while cancelling an animation. Starting another
+            // hide/control operation on that stack throws, so callbacks only queue work.
+            if (!active || insets == null || queued) return;
+            queued = true;
+            decor.post(retry);
+        }
+
+        private void clearPending() {
+            decor.removeCallbacks(retry);
+            queued = false;
+        }
+
+        private void pinNow() {
+            queued = false;
             if (!active || insets == null) return;
             if (capture == null) {
                 Capture next = new Capture();
                 capture = next;
-                // InputMonitor cannot stop WindowManager's separate edge-swipe observer. Hold the
-                // actual bar surfaces at hidden insets and zero alpha, including their backgrounds.
-                insets.controlWindowInsetsAnimation(bars(), -1, null, next.cancellation, next);
-            } else if (capture.controller != null && capture.controller.isReady()) {
+                rejected = false;
+                requesting = true;
+                try {
+                    insets.hide(bars());
+                    // InputMonitor cannot stop WindowManager's separate edge-swipe observer. Hold the
+                    // actual bar surfaces at hidden insets and zero alpha, including their backgrounds.
+                    insets.controlWindowInsetsAnimation(bars(), -1, null, next.cancellation, next);
+                } finally {
+                    requesting = false;
+                }
+            } else if (capture.controller != null && capture.controller.isReady() && !capture.hidden) {
+                capture.hidden = true;
                 capture.hide();
             }
         }
 
         private final WindowInsetsController.OnControllableInsetsChangedListener controllable = (controller, types) -> {
-            if (active && (types & bars()) != 0) pin();
+            int available = types & bars();
+            boolean changed = available != controllableTypes;
+            controllableTypes = available;
+            // Some frameworks repeat this notification as a request is rejected. Wait for
+            // availability to change or a new touch rather than retrying our own notification.
+            if (active && !requesting && available != 0 && (!rejected || changed)) pin();
         };
-
-        private void recapture() {
-            if (!active) return;
-            insets.hide(bars());
-            decor.removeCallbacks(retry);
-            decor.post(retry);
-        }
 
         private final class Capture implements WindowInsetsAnimationControlListener {
             final CancellationSignal cancellation = new CancellationSignal();
             WindowInsetsAnimationController controller;
+            boolean hidden, releasing;
 
             void hide() { controller.setInsetsAndAlpha(controller.getHiddenStateInsets(), 0f, 0f); }
 
+            void release() {
+                if (releasing) return;
+                releasing = true;
+                decor.post(() -> {
+                    releasing = false;
+                    WindowInsetsAnimationController old = controller;
+                    controller = null;
+                    if (old != null && old.isReady()) old.finish(false);
+                    cancellation.cancel();
+                });
+            }
+
             @Override public void onReady(WindowInsetsAnimationController controller, int types) {
-                if (capture != this || !active) { controller.finish(false); return; }
                 this.controller = controller;
-                hide();
+                if (capture != this || !active) release();
+                else pin();
             }
 
             @Override public void onFinished(WindowInsetsAnimationController controller) {
-                if (capture == this) { capture = null; recapture(); }
+                this.controller = null;
+                if (capture == this) { capture = null; pin(); }
             }
 
             @Override public void onCancelled(WindowInsetsAnimationController controller) {
+                this.controller = null;
                 if (capture == this) {
                     capture = null;
                     // A null controller means the request never obtained a surface. Wait for
                     // controllability or the next touch instead of spinning on a rejected request.
-                    if (controller != null) recapture();
+                    if (controller != null) pin();
+                    else { rejected = true; clearPending(); }
                 }
             }
         }

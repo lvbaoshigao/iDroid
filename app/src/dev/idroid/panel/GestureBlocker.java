@@ -82,9 +82,7 @@ final class GestureBlocker {
             Toast.makeText(c, R.string.android_gestures_root_required, Toast.LENGTH_LONG).show();
             return;
         }
-        SharedPreferences.Editor edit = prefs(c).edit().putBoolean(ENABLED, on);
-        if (on) edit.putBoolean(MainActivity.PIN_SCREEN, false);
-        edit.apply();
+        prefs(c).edit().putBoolean(ENABLED, on).apply();
         for (GestureBlocker g : live) {
             g.armed = on;
             g.keys.cancel();
