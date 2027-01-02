@@ -151,7 +151,7 @@ const Entry* by_hw_optional_name(const char* n, size_t len) {
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
-    {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
+    {"kern.osrelease", {1, 2}, [] { return str(identity::os_release()); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
     {"kern.version", {1, 4}, [] { return str(loader::is_macos()
         ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
@@ -313,6 +313,8 @@ const Entry kEntries[] = {
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
+    // getdomainname(3) reads KERN_NISDOMAINNAME. No NIS domain is configured.
+    {"kern.nisdomainname", {1, 22}, [] { return str(""); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
@@ -423,6 +425,13 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+Sys access_entry(const Entry& e, const uint64_t* a) {
+  if (!a[4]) return read_value(e, a[2], a[3]);
+  // The NIS domain is fixed. Never report that a change to it succeeded.
+  if (!strcmp(e.name, "kern.nisdomainname")) return Sys::fail(d::EPERM_);
+  return Sys::ok();  // Other static entries accept and ignore writes.
+}
+
 // Values the guest sets for names this table does not know (hw.mempath, ...): kept so
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
@@ -446,8 +455,9 @@ constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's s
 // run here; the higher, the better). libdyld asks it for each slice of /usr/lib/dyld to know the
 // architectures a process can be launched as, and installd from those which apps are
 // compatible: without an answer an arm64e_x1 firmware (an iPhone Duo's) has nothing runnable.
-// Answered there only: the other firmwares ran without it, as they are.
-bool grades_cputype() { return identity::get().cpu_subtype == 12; }
+// iOS 18's lsd and installd ask it for every app too, and take none without. Answered there
+// only: the other firmwares ran without it, as they are.
+bool grades_cputype() { return identity::get().cpu_subtype == 12 || identity::older(); }
 
 Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
   if (!newp || newlen < sizeof(int32_t) * 2) return Sys::fail(d::EINVAL_);
@@ -458,7 +468,7 @@ Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newle
   if (pair[0] == 0x0100000C) {  // CPU_TYPE_ARM64
     if (subtype == 0 || subtype == 1) grade = 1;      // arm64, arm64v8
     else if (subtype == 2) grade = 2;                 // arm64e
-    else if (subtype == 12) grade = 3;                // arm64e_x1
+    else if (subtype == 12 && identity::get().cpu_subtype == 12) grade = 3;  // arm64e_x1
   }
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint64_t cap = 0;
@@ -1035,8 +1045,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();  // writes are accepted and ignored
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -1090,8 +1099,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 void init_boot_session() {

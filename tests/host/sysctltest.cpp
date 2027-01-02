@@ -77,6 +77,9 @@ static Identity g_test_identity{};
 const Identity& get() { return g_test_identity; }
 bool phone() { return true; }
 bool ios() { return true; }
+static bool g_test_older = false;
+bool older() { return g_test_older; }
+const char* os_release() { return "27.2.0"; }
 bool watch() { return false; }
 bool tv() { return false; }
 bool homeview() { return false; }
@@ -487,6 +490,33 @@ static void test_hw_packages() {
   idroid::vm::g_guest_hi = old_hi;
 }
 
+// Darwin getdomainname(3) uses the numeric MIB even when no NIS domain is set.
+static void test_nis_domain() {
+  using namespace idroid::trap;
+  const uint64_t old_hi = idroid::vm::g_guest_hi;
+  idroid::vm::g_guest_hi = UINT64_MAX;
+  constexpr char name[] = "kern.nisdomainname";
+  const int mib[] = {1, 22};
+  const Entry* e = by_oid(mib, 2);
+  check(e && e == by_name(name, sizeof name - 1), "NIS domain resolves by name and MIB");
+  uint64_t len = 0;
+  check(e && !read_value(*e, 0, reinterpret_cast<uint64_t>(&len)).err && len == 1,
+        "empty NIS domain needs one byte");
+  char buf[2] = {'x', 'y'};
+  len = sizeof buf;
+  check(e && !read_value(*e, reinterpret_cast<uint64_t>(buf), reinterpret_cast<uint64_t>(&len)).err &&
+            len == 1 && buf[0] == 0 && buf[1] == 'y',
+        "empty NIS domain writes just the terminator");
+  Ctx ctx{};
+  char value[] = "example";
+  uint64_t args[] = {reinterpret_cast<uint64_t>(mib), 2, 0, 0, reinterpret_cast<uint64_t>(value), sizeof value};
+  check(sysctl(ctx, args).err == d::EPERM_, "NIS domain rejects numeric writes");
+  args[0] = reinterpret_cast<uint64_t>(name);
+  args[1] = sizeof name - 1;
+  check(sysctlbyname(ctx, args).err == d::EPERM_, "NIS domain rejects named writes");
+  idroid::vm::g_guest_hi = old_hi;
+}
+
 static void test_grade_cputype() {
   using namespace idroid;
   const uint64_t old_hi = vm::g_guest_hi;
@@ -544,6 +574,20 @@ static void test_grade_cputype() {
                     reinterpret_cast<uint64_t>(pair), sizeof pair);
       check(!r.err && len == sizeof grade && grade == tc.want, tag("expected grade"));
     }
+
+    // An older iOS is answered too, and has no arm64e_x1.
+    identity::g_test_identity.cpu_subtype = 2;
+    identity::g_test_older = true;
+    for (int32_t subtype : {2, 12}) {
+      int32_t slice[2] = {0x0100000C, subtype};
+      int32_t answer = -1;
+      uint64_t size = sizeof answer;
+      auto q = call(by_name, reinterpret_cast<uint64_t>(&answer), reinterpret_cast<uint64_t>(&size),
+                    reinterpret_cast<uint64_t>(slice), sizeof slice);
+      check(!q.err && answer == (subtype == 2 ? 2 : 0), tag("older iOS's grade"));
+    }
+    identity::g_test_older = false;
+    identity::g_test_identity.cpu_subtype = 12;
 
     int32_t pair[2] = {0x0100000C, 12};
     int32_t grade = -1;
@@ -681,6 +725,7 @@ int main() {
   test_hw_optional_features();
   test_read_only_system_volume();
   test_hw_packages();
+  test_nis_domain();
   test_dyn_table_full_and_null_deref();
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {

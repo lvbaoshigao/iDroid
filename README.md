@@ -47,6 +47,7 @@ Apple's other systems are built on the same kernel, so iDroid runs them too: see
 | System | Device | Status | Download | Free storage |
 | --- | --- | --- | --- | --- |
 | **iOS 27.2.1** | iPhone 14 | Default, the most complete | 11 GB | 50 GB |
+| **iOS 18.6.2** | iPhone 14 | Supported, without some features (below) | 9 GB | 39 GB |
 | **iPadOS 27.2.1** | iPad mini (6th generation) | Supported | 10.5 GB | 50 GB |
 | **macOS 27.2.1** | MacBook Air (M1) | Experimental | 14 GB | 65 GB |
 | **watchOS 27.2** | Apple Watch Series 9 | Experimental | 5 GB | 24 GB |
@@ -58,6 +59,10 @@ Choose one on the welcome screen, and add others later in **Settings → Device*
 downloads and prepares each of them on the phone. They are installed side by side, each with
 its own apps and data, and one runs at a time. In the experimental ones, some system services
 and apps do not work yet.
+
+iOS 18.6.2 is a second iPhone beside the first. Bluetooth, CarPlay, the Apple Watch link,
+AirDrop to Quick Share, packages and tweaks, the Dynamic Island and other screen sizes than the
+iPhone 14's are made for iOS 27.2.1 and not offered there.
 
 ## What it can do
 
@@ -117,7 +122,7 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
+| **Kernel** | Linux 4.14+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM minimum (8 GB recommended). Devices with 4 GB or less are not supported. |
 | **Free storage** | 50 GB free for iOS (less when using a local IPSW file), 24 to 65 GB for [the other systems](#supported-systems) |
 | **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
