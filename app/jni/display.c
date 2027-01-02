@@ -43,7 +43,7 @@
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
-enum { kBuffers = 16 };
+enum { kBuffers = kDisplayBufferCacheSize };
 struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
@@ -1255,12 +1255,10 @@ static void serve(int fd) {
       AHardwareBuffer* buffer = NULL;
       if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
       pthread_mutex_lock(&g_lock);
-      int slot = -1;
-      for (int i = 0; i < kBuffers; ++i)
-        if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
-      for (int i = 0; slot < 0 && i < kBuffers; ++i)
-        if (!g_buffers[i].buffer) slot = i;
-      if (slot < 0) slot = (int)(id % kBuffers);
+      uint64_t ids[kBuffers];
+      for (int index = 0; index < kBuffers; ++index)
+        ids[index] = g_buffers[index].buffer ? g_buffers[index].id : 0;
+      const int slot = display_buffer_cache_slot(ids, id);
       if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
         // The same buffer again (the host forgets what this end knows while the panel has no
         // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger

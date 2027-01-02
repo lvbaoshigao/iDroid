@@ -5151,18 +5151,23 @@ class Host {
         }
       }
     }
+    uint32_t download_status = RGFX_STATUS_OK;
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
       download.header.type = RGFX_CMD_SURFACE_DOWNLOAD;
       download.block_offset = offset;
       std::vector<uint8_t> reply;
       result = post(bytes_of(download), RGFX_EVT_COMPLETE, &reply, nullptr, [&] { return peer_gone(fd); });
-      if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK && ++surface_downloads_refused_ <= 8)
-        say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
+      if (result == kIOReturnSuccess) {
+        download_status = status_of(reply);
+        if (download_status != RGFX_STATUS_OK) result = kIOReturnUnsupported;
+      }
     }
     hold.lock();
     if (attach_refused && ++surfaces_refused_ <= 8)
       say("surface %u: attach on CPU lock refused (status %u)", surface, attach_status);
+    if (download_status != RGFX_STATUS_OK && ++surface_downloads_refused_ <= 8)
+      say("surface %u: the device's copy was not written to its pages (status %u)", surface, download_status);
     auto it = surfaces_.find(surface);
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;

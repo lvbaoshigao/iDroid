@@ -112,6 +112,9 @@ struct Host {
   std::mutex post_lock_;
   std::vector<uint32_t> posted_types_;
   std::atomic<uint32_t> attach_status_{RGFX_STATUS_OK};
+  std::atomic<uint32_t> download_status_{RGFX_STATUS_OK};
+  std::atomic<bool> synchronize_downloads_{false};
+  std::atomic<unsigned> download_waiters_{0};
   std::atomic<int> kill_fd_during_attach_{-100};
   template <class M, class Gone>
   int32_t post(const M& msg, unsigned, std::vector<uint8_t>* reply, void*, Gone gone) {
@@ -127,6 +130,14 @@ struct Host {
       if (kill_fd >= 0) g_gone_fd.store(kill_fd, std::memory_order_release);
       assert(!gone() && "ATTACH must not be interruptible once submitted");
       if (reply) reply->assign(1, static_cast<uint8_t>(attach_status_.load(std::memory_order_acquire)));
+      return kIOReturnSuccess;
+    }
+    if (type == RGFX_CMD_SURFACE_DOWNLOAD) {
+      if (synchronize_downloads_.load(std::memory_order_acquire)) {
+        download_waiters_.fetch_add(1, std::memory_order_acq_rel);
+        while (download_waiters_.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+      }
+      if (reply) reply->assign(1, static_cast<uint8_t>(download_status_.load(std::memory_order_acquire)));
       return kIOReturnSuccess;
     }
     if (reply) reply->assign(1, RGFX_STATUS_OK);
@@ -301,8 +312,95 @@ int main() {
     assert(h.surfaces_refused_ == refused_before + 2);
     assert(h.surfaces_[93].deferred && h.surfaces_[94].deferred);
   }
+  for (bool read_only : {true, false})
+    for (bool deferred : {false, true})
+      for (bool pending_write : {false, true}) {
+        Host retry_host;
+        SurfaceBlock& surface_block = retry_host.surfaces_[95];
+        surface_block.serial = 95;
+        surface_block.written = true;
+        surface_block.deferred = deferred;
+        surface_block.cpu_gen = 7;
+        store64(retry_host.region_, 7);
+        if (pending_write) retry_host.surface_writes_.add(surface_block.writes, kQueue, 1);
+        const SurfaceWrites::List original_writes = surface_block.writes;
+        retry_host.download_status_.store(RGFX_STATUS_REFUSED, std::memory_order_release);
+        for (unsigned attempt = 0; attempt < 10; ++attempt) {
+          retry_host.posted_types_.clear();
+          assert(retry_host.surface_lock(-1, 95, read_only) == kIOReturnUnsupported);
+          assert(surface_block.written && !surface_block.syncing && !surface_block.deferred);
+          assert(surface_block.writes == original_writes);
+          assert(surface_block.cpu_gen == 7 && load64(retry_host.region_) == 7);
+          assert(retry_host.surface_downloads_ == 0 && retry_host.surface_downloads_refused_ == attempt + 1);
+          assert(retry_host.posted_types_.size() == (deferred && attempt == 0 ? 2u : 1u));
+          assert(retry_host.posted_types_.back() == RGFX_CMD_SURFACE_DOWNLOAD);
+          if (deferred && attempt == 0) assert(retry_host.posted_types_.front() == RGFX_CMD_SURFACE_PAGES);
+        }
+        retry_host.download_status_.store(RGFX_STATUS_OK, std::memory_order_release);
+        retry_host.posted_types_.clear();
+        assert(retry_host.surface_lock(-1, 95, read_only) == kIOReturnSuccess);
+        assert(!surface_block.written && !surface_block.syncing && surface_block.writes.empty());
+        const uint64_t expected_generation = read_only ? 7 : 8;
+        assert(surface_block.cpu_gen == expected_generation && load64(retry_host.region_) == expected_generation);
+        assert(retry_host.surface_downloads_ == 1 && retry_host.surface_downloads_refused_ == 10);
+        assert(retry_host.surface_deferred_attached_ == (deferred ? 1u : 0u));
+        assert(retry_host.posted_types_.size() == 1 &&
+               retry_host.posted_types_.front() == RGFX_CMD_SURFACE_DOWNLOAD);
+      }
+  {
+    Host concurrent_host;
+    for (uint32_t surface_id : {96u, 97u}) {
+      SurfaceBlock& surface_block = concurrent_host.surfaces_[surface_id];
+      surface_block.serial = surface_id;
+      surface_block.written = true;
+      surface_block.cpu_gen = 7;
+    }
+    concurrent_host.download_status_.store(RGFX_STATUS_REFUSED, std::memory_order_release);
+    concurrent_host.synchronize_downloads_.store(true, std::memory_order_release);
+    std::thread first_download([&] { assert(concurrent_host.surface_lock(-1, 96, true) == kIOReturnUnsupported); });
+    std::thread second_download([&] { assert(concurrent_host.surface_lock(-1, 97, true) == kIOReturnUnsupported); });
+    first_download.join();
+    second_download.join();
+    assert(concurrent_host.download_waiters_.load(std::memory_order_acquire) == 2);
+    assert(concurrent_host.surface_downloads_refused_ == 2 && concurrent_host.surface_downloads_ == 0);
+    for (uint32_t surface_id : {96u, 97u}) {
+      const SurfaceBlock& surface_block = concurrent_host.surfaces_[surface_id];
+      assert(surface_block.written && !surface_block.syncing && surface_block.cpu_gen == 7);
+    }
+  }
 }
 """
+
+
+class SurfaceLockSourceContract(unittest.TestCase):
+    def test_download_refusal_is_not_transport_success(self):
+        method = block('  int32_t surface_lock(int fd,')
+        download_start = method.index('    if (written && result == kIOReturnSuccess) {')
+        completion = method.index('    hold.lock();', download_start)
+        download = method[download_start:completion]
+        self.assertIn('download_status = status_of(reply);', download)
+        self.assertRegex(download, r'if \(download_status != RGFX_STATUS_OK\)\s*result = kIOReturnUnsupported;')
+
+    def test_download_refusal_accounting_holds_surface_mutex(self):
+        method = block('  int32_t surface_lock(int fd,')
+        snapshot = method.index('    b.written = false;')
+        completion = method.index('    hold.lock();', snapshot)
+        self.assertNotIn('surface_downloads_refused_', method[snapshot:completion])
+        self.assertIn('if (download_status != RGFX_STATUS_OK && ++surface_downloads_refused_ <= 8)',
+                      method[completion:])
+
+    def test_failure_keeps_dirty_state_outside_success_cleanup(self):
+        method = block('  int32_t surface_lock(int fd,')
+        completion = method.index('    hold.lock();', method.index('    b.written = false;'))
+        cleanup_start = method.index('      if (result == kIOReturnSuccess) {', completion)
+        failure_start = method.index('      } else if (written) {', cleanup_start)
+        success = method[cleanup_start:failure_start]
+        failure = method[failure_start:method.index('    surface_changed_.notify_all();', failure_start)]
+        self.assertIn('surface_writes_.downloaded(now.writes, writes);', success)
+        self.assertIn('++now.cpu_gen', success)
+        self.assertIn('now.written = true;', failure)
+        self.assertNotIn('surface_writes_.downloaded', failure)
+        self.assertNotIn('++now.cpu_gen', failure)
 
 
 class SurfaceRetire(unittest.TestCase):

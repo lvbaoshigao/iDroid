@@ -34,13 +34,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -332,7 +332,6 @@ class DisplayOut {
     std::vector<AHardwareBuffer*> drop;
     for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
       if (!owner || it->first.first == owner) {
-        sent_.erase(it->second);
         drop.push_back(it->first.second);
         it = fallback_ids_.erase(it);
       } else {
@@ -348,7 +347,6 @@ class DisplayOut {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = fallback_ids_.find({source, buffer});
       if (it != fallback_ids_.end()) {
-        sent_.erase(it->second);
         release = it->first.second;
         fallback_ids_.erase(it);
       }
@@ -476,14 +474,15 @@ class DisplayOut {
                          bool sure, const DisplayColorState& frame_color, uint32_t* out_seq, bool* out_awaited,
                          uint64_t* out_sent_ns) {
     bool ok = true;
-    if (!sent_.count(id)) {
+    const int slot = display_buffer_cache_slot(sent_.data(), id);
+    if (sent_[slot] != id) {
       AHardwareBuffer_Desc d = {};
       AHardwareBuffer_describe(buffer, &d);
       DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
                          d.height};
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
+      if (ok) sent_[slot] = id;
     }
     const uint32_t seq = ++seq_;
     // An app that says when a frame is on the glass is asked of every swap's frame, so that the
@@ -957,7 +956,7 @@ class DisplayOut {
         paces_frames_ = false;
         sent_color_valid_ = false;
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
-        sent_.clear();
+        sent_.fill(0);
         drop = take_fallback_buffers_locked(nullptr);
         dropped_pending.assign(panvk_ahb_queue_.begin(), panvk_ahb_queue_.end());
         panvk_ahb_queue_.clear();
@@ -1018,7 +1017,7 @@ class DisplayOut {
   bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
-  std::set<uint64_t> sent_;          // the buffers this link's app knows
+  std::array<uint64_t, kDisplayBufferCacheSize> sent_{};
   std::map<std::pair<const void*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence (AImageReader path)

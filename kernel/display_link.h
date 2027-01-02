@@ -13,8 +13,8 @@
 //
 // Host to app:
 //   a buffer:  'IDBF', id low, id high, width, height. The next packet is the buffer's handle,
-//              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent once a buffer, before
-//              its first frame.
+//              as AHardwareBuffer_sendHandleToUnixSocket writes it. Sent before its first
+//              frame and again after its handle leaves the receiver's bounded cache.
 //   a frame:   'IDFR', id low, id high, sequence, flags. Bit 0 says the packet carries an
 //              acquire fence. Bit 1 says this host accepts release fences and retains frames
 //              until they are released even if the app's layer goes away. Bit 2 asks when the
@@ -125,6 +125,16 @@ enum {
 };
 
 enum { kDisplayVersion = 1 };
+
+enum { kDisplayBufferCacheSize = 16 };
+
+static inline int display_buffer_cache_slot(const uint64_t ids[kDisplayBufferCacheSize], uint64_t id) {
+  for (int index = 0; index < kDisplayBufferCacheSize; ++index)
+    if (ids[index] == id) return index;
+  for (int index = 0; index < kDisplayBufferCacheSize; ++index)
+    if (ids[index] == 0) return index;
+  return (int)(id % kDisplayBufferCacheSize);
+}
 
 enum {
   kDisplayRefreshMinHz = 30,

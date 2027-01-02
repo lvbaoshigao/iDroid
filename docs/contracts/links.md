@@ -83,6 +83,20 @@ These are facts about the present, and the reason for the planned work below.
   machine or a browser boundary as they are.
 - **The battery link carries three unrelated things** (battery, location, cellular).
 
+### Display buffer handles
+
+The Android receiver retains 16 buffer handles per display connection. An `IDBF` keeps an
+existing ID's slot, otherwise takes the first empty slot, otherwise replaces slot `id % 16`.
+`display_buffer_cache_slot` in `kernel/display_link.h` is shared by the receiver and the
+GPU host's mirror of that cache. Before each `IDFR`, the sender supplies an `IDBF` and its
+handle if the ID is absent from that mirror. A buffer seen earlier on the connection may
+have been evicted and need its handle again. IDs are opaque 64-bit values, not slot numbers.
+
+Only a complete buffer-header and handle send updates the mirror. Producer buffer removal
+or ring retirement does not empty a receiver slot; another `IDBF` replaces it. Disconnect
+clears both caches. Repeating an existing ID keeps the receiver's original handle, avoiding
+an unintended SurfaceFlinger buffer-cache eviction. Packet layouts and version 1 are unchanged.
+
 ### Camera stream zoom
 
 The first byte on `camera.sock` selects a mode. Capture modes 5, 6 and 7

@@ -7,6 +7,9 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Display handle caches and failed surface downloads](frame-delivery-coherence.md) — keeping
+  the host's handle cache consistent with the Android receiver and retaining dirty pixels
+  after a refused GPU-to-CPU synchronization; source regressions are not game-frame validation.
 - [Escaped buffer ranges and retiring surface textures](escaped-buffer-ranges.md) — avoiding
   whole-pool cache maintenance for individual GPU addresses, bounded range compaction and
   finding a live IOSurface texture during destruction.
