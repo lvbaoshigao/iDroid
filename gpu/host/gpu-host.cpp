@@ -3963,12 +3963,10 @@ class Host {
             }
             if (range.length > available) text += " !truncated-sampler-range";
           } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ||
-                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER ||
-                                    h.tag == RGFX_OP_COMPUTE_SET_BUFFER) && h.len >= sizeof h + sizeof(RgfxOpSetBuffer)) {
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER) && h.len >= sizeof h + sizeof(RgfxOpSetBuffer)) {
             RgfxOpSetBuffer binding;
             memcpy(&binding, record.data() + o + sizeof h, sizeof binding);
-            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ? 'v' :
-                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER ? 'f' : 'c';
+            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ? 'v' : 'f';
             char one[128];
             snprintf(one, sizeof one, " %cb%llu=#%llx+%llu@%u", stage, (unsigned long long)binding.index,
                      (unsigned long long)binding.buffer_obj_id, (unsigned long long)binding.offset, pass_draws);

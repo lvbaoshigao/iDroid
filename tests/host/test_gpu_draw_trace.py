@@ -57,6 +57,21 @@ class DrawTraceSourceContract(unittest.TestCase):
         self.assertIn("forget(depth_states_), forget(texture_descriptors_), forget(texture_views_), forget(texture_backings_)", SOURCE)
         self.assertIn("iterator->first.first >> RGFX_CONTEXT_OBJ_ID_SHIFT", SOURCE)
 
+    def test_compute_buffer_bindings_use_range_wire_format(self):
+        self.assertNotRegex(SOURCE, r"\bRGFX_OP_COMPUTE_SET_BUFFER\b")
+        scan = SOURCE[SOURCE.index("void scan_posted("):SOURCE.index("// A completion's delivery:")]
+        scalar = scan[scan.index("trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ||"):
+                      scan.index("trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS ||")]
+        self.assertIn("sizeof(RgfxOpSetBuffer)", scalar)
+        self.assertNotIn("RGFX_OP_COMPUTE_SET_BUFFERS", scalar)
+        ranged = scan[scan.index("trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS ||"):
+                      scan.index("trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET ||")]
+        self.assertIn("g_draw_trace_window.enabled() && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS", ranged)
+        self.assertIn("RgfxOpBindRange range;", ranged)
+        self.assertIn("sizeof(RgfxBufferBinding)", ranged)
+        self.assertIn("RgfxBufferBinding binding;", ranged)
+        self.assertIn("range.location + index", ranged)
+
     def test_sampler_metadata_includes_flags_filters_and_clamp_variants(self):
         self.assertIn("h.type == RGFX_CMD_SAMPLER_CREATE", SOURCE)
         self.assertIn("size >= RGFX_SAMPLER_CREATE_EXT_OFFSET + sizeof extension", SOURCE)
