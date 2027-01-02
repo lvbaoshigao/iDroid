@@ -533,6 +533,15 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, which replaces the host's `-v` for that boot.
 
+For an `UnknownIntrinsic` translation refusal, the explicit log target
+`--env REIMS_VGPU_LOG=reims_vgpu_vulkan::rt_platform::unbuilt=debug` appends the
+unknown intrinsic's name to the first refusal of that class. The name is quoted, escaped
+and limited to 256 Unicode characters plus a truncation marker. A general debug level or
+parent target does not enable it. Other translator symbols and locations stay hidden; no
+shader bytes are exported, and the guest's error is unchanged. Remove the target for normal
+runs. Like other host environment arguments, changing it takes effect on the next host
+start, not in a game already running.
+
 ## Frame timing
 
 For an opt-in trial on Android 13+, pass `--adaptive-phase` to ikernel. The app

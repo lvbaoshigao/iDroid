@@ -75,3 +75,4 @@ new-Track-Shared-coherence-flush-points.patch
 racehorse-Index-escaped-resources-by-Arc-identity.patch
 bug-Declare-escaped-buffers-without-their-parent-blo.patch
 bug-Present-the-newest-live-IOSurface-texture.patch
+new-Add-opt-in-unknown-intrinsic-refusal-diagnostics.patch
