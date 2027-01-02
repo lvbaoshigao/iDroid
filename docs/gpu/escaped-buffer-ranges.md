@@ -34,6 +34,26 @@ The regressions cover separated buffers, aliases, writes through escaped address
 whole-heap compatibility. They must retain real GPU work: an empty command buffer can skip
 submission and therefore legitimately perform no submission-time cache maintenance.
 
+## Heap declarations across pass cuts
+
+A render pass can continue in another runtime command buffer. The new piece keeps the old
+piece's blocks, fences and parameter-ring storage, but computes address-based reads and
+writes from its own commands. A block kept only by `use_heap` must retain that classification
+when carried: treating its retention as a direct use introduces whole-block flush and
+invalidate even when the new piece reaches no memory through addresses.
+
+`Building::carry` preserves the source recording's declaration-only marker. A direct use in
+either recording still takes precedence, actual buffer and texture writes keep their own
+ranges, and the existing driver workaround that requires whole-block Shared heap coherence
+remains in force. This does not narrow a heap's range or the scope of shared-event settling.
+
+The runtime regressions cover zero, one and three cuts with real Private or Shared fills.
+Unused heap declarations must add no cache-maintenance calls; a Shared fill still flushes
+and settles its own atom-aligned bytes. A separate classification matrix covers direct uses
+before and after the declaration, a direct use in the destination recording, both memory
+classes, and the device's ordinary and non-coherent-view modes. These tests require a runtime
+device; syntax and patch-replay checks alone do not establish frame-rate or pixel correctness.
+
 ## Surface retirement
 
 A texture's live table entry can disappear before its IOSurface name is removed. Selecting

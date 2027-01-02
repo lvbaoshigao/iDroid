@@ -128,3 +128,4 @@ Runtime-probe-linear-RT-plane-layout-and-honor-verif.patch
 Runtime-import-Android-dma-heap-for-Shared-pool.patch
 new-Declare-buffer-ranges-without-alias-hazards.patch
 racehorse-Amortize-Shared-write-range-compaction.patch
+bug-Preserve-heap-coherence-declarations-across-pass.patch
