@@ -199,10 +199,16 @@ public final class GestureServerReplay {
         check(Parcel.live==0,"event parcel leaked"); output.reset();
     }
     static void unavailable(int session,int device,long began) throws Exception {
+        unavailable(session,device,began,1);
+    }
+    static void unavailable(int session,int device,long firstDownTime,int count) throws Exception {
         DataInputStream input=input();
-        check(input.readInt()==GestureBlockProtocol.UNCAPTURED && input.readInt()==session
-                && input.readInt()==device && input.readLong()==began && input.available()==0,
-                "the missing monitor copy was not identified"); output.reset();
+        for(int index=0;index<count;index++)
+            check(input.readInt()==GestureBlockProtocol.UNCAPTURED && input.readInt()==session
+                    && input.readInt()==device && input.readLong()==firstDownTime+index,
+                    "the missing monitor copies were not identified in order");
+        check(input.available()==0,"unexpected extra uncaptured gesture notification");
+        output.reset();
     }
     static MotionEvent event(int source,int action,int pointers,int serial,int device,long began,float x,float y) {
         return new MotionEvent(source,action,pointers,serial,device,began,x,y);
@@ -336,7 +342,7 @@ public final class GestureServerReplay {
             claim(helper,10,2,500+i);
             if(i>=32) unavailable(10,2,500+i-32);
         }
-        protectedMonitor.emit(event(TOUCH,0,1,1,2,600,0,50)); unavailable(10,2,502);
+        protectedMonitor.emit(event(TOUCH,0,1,1,2,600,0,50)); unavailable(10,2,502,31);
         for(int i=0;i<256;i++) protectedMonitor.emit(event(TOUCH,i%2==0?5:6,2,2+i,2,600,0,50));
         unavailable(10,2,600);
         check(protectedMonitor.pilfers==1 && MotionEvent.live==1,"overflow discarded or claimed an owned gesture");
