@@ -160,6 +160,8 @@ import com.android.internal.statusbar.IStatusBarService.Service;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.ArrayList;
 
 public final class GestureServerReplay {
     static final int TOUCH=0x1002,STYLUS=0x4002,MOUSE=0x2002;
