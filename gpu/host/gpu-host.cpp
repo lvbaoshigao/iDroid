@@ -87,6 +87,8 @@
 #include "reims_graphics_wire.h"
 #include "reims_vgpu.h"
 
+#include "draw_trace_window.hpp"
+
 #include "RgfxContextSlots.hpp"
 #include "RgfxDeferredAnswers.hpp"
 #include "RgfxFeatures.hpp"
@@ -265,6 +267,7 @@ bool g_trace_frames = false;  // --trace-frames: display stages on CLOCK_MONOTON
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_trace_pipelines = false;  // Correlate device-loss records even when a command buffer never completes.
+DrawTraceWindow g_draw_trace_window;
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_pool = true;  // --no-pool: disable the Shared pool (shared buffers fall back to region)
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
@@ -1881,6 +1884,22 @@ class Host {
       say("context %u: its close was answered %u", c.context, status);
     // Before its slot is another's: the releases name the context.
     surfaces_release_unheld(c);
+    if (g_trace || g_draw_trace_window.enabled()) {
+      std::lock_guard<std::mutex> hold(trace_lock_);
+      auto forget = [&](auto& objects) {
+        for (auto iterator = objects.begin(); iterator != objects.end();) {
+          if ((iterator->first >> RGFX_CONTEXT_OBJ_ID_SHIFT) == c.context) iterator = objects.erase(iterator);
+          else ++iterator;
+        }
+      };
+      forget(sizes_), forget(formats_), forget(kinds_), forget(names_), forget(where_);
+      forget(depth_states_), forget(texture_descriptors_), forget(texture_views_), forget(texture_backings_);
+      forget(buffer_lengths_), forget(sampler_descriptors_);
+      for (auto iterator = posted_text_.begin(); iterator != posted_text_.end();) {
+        if ((iterator->first.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) == c.context) iterator = posted_text_.erase(iterator);
+        else ++iterator;
+      }
+    }
     // Once the device has answered, OpenContext and ResourceIds can reuse the slots
     // and chunks even while the detached blocks are still waiting to be cleared.
     {
@@ -2390,11 +2409,15 @@ class Host {
                 c.context, (unsigned long long)obj_id, surface, (unsigned long long)name, answer.status);
         if (answer.status == RGFX_STATUS_OK) {
           memcpy(struct_out.data(), &answer.desc, sizeof answer.desc);
-          if (g_trace) {
+          if (g_trace || g_draw_trace_window.enabled()) {
             std::lock_guard<std::mutex> hold(trace_lock_);
             sizes_[obj_id] = {answer.desc.width, answer.desc.height};
             formats_[obj_id] = answer.desc.pixel_format;
             kinds_[obj_id] = 'x';
+            if (g_trace_draws) {
+              texture_views_.erase(obj_id), texture_backings_.erase(obj_id);
+              texture_descriptors_[obj_id] = answer.desc;
+            }
           }
         }
         return kIOReturnSuccess;
@@ -2727,7 +2750,8 @@ class Host {
                  type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
-        if (g_trace || (g_trace_pipelines && (pipeline || type == RGFX_CMD_DEPTH_STENCIL_CREATE)))
+        if (g_trace || g_draw_trace_window.enabled() ||
+            (g_trace_pipelines && (pipeline || type == RGFX_CMD_DEPTH_STENCIL_CREATE)))
           note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
@@ -2887,9 +2911,9 @@ class Host {
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
           at += h.size;
         }
-        if (g_trace || g_trace_pipelines)
+        if (g_trace || g_draw_trace_window.enabled() || g_trace_pipelines)
           for (uint64_t at = 0; at < size; at += header_at(at).size)
-            if (g_trace || header_at(at).type == RGFX_CMD_DEPTH_STENCIL_CREATE)
+            if (g_trace || g_draw_trace_window.enabled() || header_at(at).type == RGFX_CMD_DEPTH_STENCIL_CREATE)
               note_texture(struct_in + at, header_at(at).size);
         auto queue_listed = [&](uint64_t obj_id) {
           std::lock_guard<std::mutex> hold(lock_);
@@ -3241,8 +3265,47 @@ class Host {
     memcpy(&h, message, sizeof h);
     uint64_t obj_id = 0;
     memcpy(&obj_id, message + sizeof h, sizeof obj_id);
+    if (h.type == RGFX_CMD_OBJECT_DESTROY) {
+      std::lock_guard<std::mutex> hold(trace_lock_);
+      sizes_.erase(obj_id), formats_.erase(obj_id), kinds_.erase(obj_id);
+      texture_descriptors_.erase(obj_id), texture_views_.erase(obj_id), texture_backings_.erase(obj_id);
+      depth_states_.erase(obj_id), names_.erase(obj_id), where_.erase(obj_id), buffer_lengths_.erase(obj_id);
+      sampler_descriptors_.erase(obj_id);
+      return;
+    }
+    if (h.type == RGFX_CMD_SAMPLER_CREATE && size >= sizeof(RgfxSamplerCreate)) {
+      if (!g_trace_draws) return;
+      RgfxSamplerCreate sampler;
+      RgfxSamplerCreateExt extension = {};
+      memcpy(&sampler, message, sizeof sampler);
+      if (size >= RGFX_SAMPLER_CREATE_EXT_OFFSET + sizeof extension)
+        memcpy(&extension, message + RGFX_SAMPLER_CREATE_EXT_OFFSET, sizeof extension);
+      std::lock_guard<std::mutex> hold(trace_lock_);
+      if (sampler_descriptors_.size() > 20000) sampler_descriptors_.clear();
+      sampler_descriptors_[obj_id] = {sampler, extension};
+      return;
+    }
+    auto buffer_length = [&](const auto& buffer) {
+      if (!g_trace_draws) return;
+      std::lock_guard<std::mutex> hold(trace_lock_);
+      if (buffer_lengths_.size() > 200000) buffer_lengths_.clear();
+      buffer_lengths_[obj_id] = buffer.length;
+    };
+    if (h.type == RGFX_CMD_BUFFER_CREATE && size >= sizeof(RgfxBufferCreate)) {
+      RgfxBufferCreate buffer;
+      memcpy(&buffer, message, sizeof buffer);
+      buffer_length(buffer);
+      return;
+    } else if (h.type == RGFX_CMD_MANAGED_BUFFER_CREATE && size >= sizeof(RgfxManagedBufferCreate)) {
+      RgfxManagedBufferCreate buffer;
+      memcpy(&buffer, message, sizeof buffer);
+      buffer_length(buffer);
+      return;
+    }
     std::pair<uint32_t, uint32_t> wh = {0, 0};
     uint32_t format = 0;
+    std::optional<RgfxTextureDescriptor> descriptor;
+    std::pair<uint64_t, uint64_t> backing = {};
     // Where a buffer's bytes are in the region, for a kernel's uniforms.
     auto place = [&](uint64_t id, uint64_t at) {
       std::lock_guard<std::mutex> hold(trace_lock_);
@@ -3262,14 +3325,17 @@ class Host {
     } else if (h.type == RGFX_CMD_BUFFER_OVER_HOST_MEMORY && size >= sizeof(RgfxBufferOverHostMemory)) {
       RgfxBufferOverHostMemory m;
       memcpy(&m, message, sizeof m);
+      buffer_length(m);
       return place(obj_id, m.region_offset);
     } else if (h.type == RGFX_CMD_BUFFER_OVER_PAGES && size >= sizeof(RgfxBufferOverPages)) {
       RgfxBufferOverPages m;
       memcpy(&m, message, sizeof m);
+      buffer_length(m);
       return place(obj_id, m.block_offset + m.offset);
     } else if (h.type == RGFX_CMD_BUFFER_AT_OFFSET && size >= sizeof(RgfxBufferAtOffset)) {
       RgfxBufferAtOffset m;
       memcpy(&m, message, sizeof m);
+      buffer_length(m);
       uint64_t heap = 0;
       if (placed(m.heap_obj_id, &heap)) place(obj_id, heap + m.offset);
       return;
@@ -3282,6 +3348,8 @@ class Host {
     if (h.type == RGFX_CMD_TEXTURE_CREATE && size >= sizeof(RgfxTextureCreate)) {
       RgfxTextureCreate m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
+      backing = {m.heap_obj_id, m.heap_offset};
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = m.heap_obj_id ? 'h' : 'p';
@@ -3289,30 +3357,37 @@ class Host {
     } else if (h.type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
       RgfxTextureFromIOSurface m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = 'i';
     } else if (h.type == RGFX_CMD_MANAGED_TEXTURE_CREATE && size >= sizeof(RgfxManagedTextureCreate)) {
       RgfxManagedTextureCreate m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = 'm';
     } else if (h.type == RGFX_CMD_TEXTURE_FROM_BUFFER && size >= sizeof(RgfxTextureFromBuffer)) {
       RgfxTextureFromBuffer m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
+      backing = {m.buffer_obj_id, m.offset};
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = 'b';
     } else if (h.type == RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER && size >= sizeof(RgfxLinearTextureFromBuffer)) {
       RgfxLinearTextureFromBuffer m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
+      backing = {m.buffer_obj_id, m.offset};
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = 'l';
     } else if (h.type == RGFX_CMD_SHARED_TEXTURE_CREATE && size >= sizeof(RgfxSharedTextureCreate)) {
       RgfxSharedTextureCreate m;
       memcpy(&m, message, sizeof m);
+      descriptor = m.desc;
       wh = {m.desc.width, m.desc.height};
       format = m.desc.pixel_format;
       kind = 's';
@@ -3324,7 +3399,7 @@ class Host {
       if (m.name_offset > size || m.name_len > size - m.name_offset) return;
       if (g_trace_pipelines)
         say("pipeline 0x%llx compute %.*s", (unsigned long long)obj_id, (int)m.name_len, message + m.name_offset);
-      if (!g_trace) return;
+      if (!g_trace && !g_draw_trace_window.enabled()) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.name_offset, m.name_len);
@@ -3353,15 +3428,20 @@ class Host {
               attachment.write_mask);
         }
       }
-      if (!g_trace) return;
+      if (!g_trace && !g_draw_trace_window.enabled()) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.fragment_name_offset, m.fragment_name_len);
       return;
     } else if (h.type == RGFX_CMD_DEPTH_STENCIL_CREATE && size >= sizeof(RgfxDepthStencilCreate)) {
-      if (!g_trace_pipelines) return;
       RgfxDepthStencilCreate state;
       memcpy(&state, message, sizeof state);
+      if (g_trace || g_draw_trace_window.enabled()) {
+        std::lock_guard<std::mutex> hold(trace_lock_);
+        if (depth_states_.size() > 20000) depth_states_.clear();
+        depth_states_[obj_id] = state;
+      }
+      if (!g_trace_pipelines) return;
       say("depth-state 0x%llx compare %u write %u front %u,%u,%u,%u,%#x,%#x back %u,%u,%u,%u,%#x,%#x",
           (unsigned long long)obj_id, state.depth_compare, state.depth_write_enabled,
           state.front.stencil_compare, state.front.stencil_fail_op, state.front.depth_fail_op,
@@ -3375,6 +3455,10 @@ class Host {
       std::lock_guard<std::mutex> hold(trace_lock_);
       auto it = sizes_.find(m.parent_obj_id);
       if (it != sizes_.end()) sizes_[obj_id] = it->second;
+      if (g_trace_draws) {
+        texture_descriptors_.erase(obj_id), texture_backings_.erase(obj_id);
+        texture_views_[obj_id] = m;
+      }
       formats_[obj_id] = m.pixel_format;
       kinds_[obj_id] = 'v';
       return;
@@ -3382,10 +3466,69 @@ class Host {
       return;
     }
     std::lock_guard<std::mutex> hold(trace_lock_);
-    if (sizes_.size() > 200000) sizes_.clear(), formats_.clear(), kinds_.clear();
+    if (sizes_.size() > 200000) {
+      sizes_.clear(), formats_.clear(), kinds_.clear();
+      texture_descriptors_.clear(), texture_views_.clear(), texture_backings_.clear();
+    }
     sizes_[obj_id] = wh;
     formats_[obj_id] = format;
     kinds_[obj_id] = memoryless ? static_cast<char>(toupper(kind)) : kind;
+    if (g_trace_draws) {
+      texture_views_.erase(obj_id), texture_descriptors_.erase(obj_id), texture_backings_.erase(obj_id);
+      if (descriptor) texture_descriptors_[obj_id] = *descriptor;
+      if (backing.first) texture_backings_[obj_id] = backing;
+    }
+  }
+
+  std::string texture_details_locked(uint64_t id) {
+    char fields[256];
+    auto descriptor = texture_descriptors_.find(id);
+    if (descriptor != texture_descriptors_.end()) {
+      const auto& desc = descriptor->second;
+      snprintf(fields, sizeof fields, "(type=%u,format=%u,width=%u,height=%u,depth=%u,array=%u,mips=%u,samples=%u,options=%#x,usage=%#x)",
+               desc.texture_type, desc.pixel_format, desc.width, desc.height, desc.depth, desc.array_length, desc.mipmap_level_count,
+               desc.sample_count, desc.options, desc.usage);
+      std::string detail = fields;
+      auto backing = texture_backings_.find(id);
+      if (backing != texture_backings_.end()) {
+        snprintf(fields, sizeof fields, "(backing=#%llx,offset=%llu)",
+                 (unsigned long long)backing->second.first, (unsigned long long)backing->second.second);
+        detail += fields;
+      }
+      return detail;
+    }
+    auto view = texture_views_.find(id);
+    if (view != texture_views_.end()) {
+      const auto& desc = view->second;
+      snprintf(fields, sizeof fields, "(parent=#%llx,flags=%#x,type=%u,levels=%u+%u,slices=%u+%u)",
+               (unsigned long long)desc.parent_obj_id, desc.flags, desc.texture_type,
+               desc.level_start, desc.level_count, desc.slice_start, desc.slice_count);
+      return fields;
+    }
+    return "(descriptor=?)";
+  }
+
+  std::string buffer_details_locked(uint64_t id, uint64_t offset) {
+    auto length = buffer_lengths_.find(id);
+    if (length == buffer_lengths_.end()) return "(length=?)";
+    return "(length=" + std::to_string(length->second) +
+        (offset > length->second ? ",offset-out-of-range)" : ")");
+  }
+
+  std::string sampler_details_locked(uint64_t id) {
+    if (!id) return "(nil)";
+    auto sampler = sampler_descriptors_.find(id);
+    if (sampler == sampler_descriptors_.end()) return "(descriptor=?)";
+    const auto& desc = sampler->second.first;
+    const auto& extension = sampler->second.second;
+    char fields[512];
+    snprintf(fields, sizeof fields,
+             "(min=%u,mag=%u,mip=%u,address=%u,%u,%u,border=%u,compare=%u,anisotropy=%u,flags=%#x,lod-bits=%#x,%#x,reduction=%u,bias-bits=%#x)",
+             desc.min_filter, desc.mag_filter, desc.mip_filter,
+             desc.s_address_mode, desc.t_address_mode, desc.r_address_mode,
+             desc.border_color, desc.compare_function, desc.max_anisotropy, desc.flags,
+             desc.lod_min_clamp_bits, desc.lod_max_clamp_bits, extension.reduction_mode, extension.lod_bias_bits);
+    return fields;
   }
 
   // Buffer `seqno` of the queue finished, and every one up to `through` (lock_ held). Whether
@@ -3403,20 +3546,36 @@ class Host {
   // The highest of the buffers whose completion is new, 0 where none is.
   uint64_t note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
                           std::vector<std::string>* deferred_logs) {
+    auto gap = [&](const char* reason) {
+      if (!deferred_logs || (!g_trace && !g_draw_trace_window.peer(c.name)) ||
+          (g_draw_trace_window.enabled() && trace_gap_shown_)) return;
+      trace_gap_shown_ = true;
+      deferred_logs->push_back(format_log(
+          "trace-gap %s: queue 0x%llx %s", c.name.c_str(), (unsigned long long)q.create.obj_id, reason));
+    };
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.last_producer > data) return 0;  // (overrun: nothing to read whole)
+    if (!data || producer - q.last_producer > data) {
+      gap("completion overrun");
+      return 0;
+    }
     uint64_t moved = 0;
     for (uint64_t at = q.last_producer; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
-      if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) {
+        gap("invalid completion entry");
+        break;
+      }
+      if ((g_trace || g_draw_trace_window.peer(c.name)) && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
-        deferred_logs->push_back(format_log(
-            "rec %s: seq %llu %s at %.2f", c.name.c_str(), (unsigned long long)h.seqno,
-            words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" :
-            words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms()));
+        std::lock_guard<std::mutex> tracing(trace_lock_);
+        if (g_trace || posted_text_.count({q.create.obj_id, h.seqno}))
+          deferred_logs->push_back(format_log(
+              "rec %s: seq %llu %s at %.2f [queue=0x%llx]", c.name.c_str(), (unsigned long long)h.seqno,
+              words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" :
+              words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms(),
+              (unsigned long long)q.create.obj_id));
       }
       if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
@@ -3431,16 +3590,23 @@ class Host {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
           note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          if (g_trace) {
+          if (g_trace || g_draw_trace_window.peer(c.name)) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
-            if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
             auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            deferred_logs->push_back(format_log(
-                "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
-                (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
+            if (g_trace || it != posted_text_.end()) {
+              if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
+              deferred_logs->push_back(format_log(
+                  "cb %s: seq %llu from %.1f ms ran %.1f ms:%s [queue=0x%llx status=%u]", c.name.c_str(),
+                  (unsigned long long)h.seqno,
+                  (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
+                  (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?",
+                  (unsigned long long)q.create.obj_id, status));
+            }
             if (it != posted_text_.end()) posted_text_.erase(it);
-            if (posted_text_.size() > 4096) posted_text_.clear();
+            if (posted_text_.size() > 4096) {
+              gap("pending command descriptions discarded");
+              posted_text_.clear();
+            }
           }
         }
       }
@@ -3455,17 +3621,25 @@ class Host {
   void note_posted(Client& c, Queue& q, std::vector<std::string>* deferred_logs) {
     // Keep the decision outside the op loop. The normal -v scan needs neither
     // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q, deferred_logs);
+    if (g_trace || g_draw_trace_window.wants(c.name)) scan_posted<true>(c, q, deferred_logs);
     else scan_posted<false>(c, q, deferred_logs);
   }
 
   template <bool trace>
   void scan_posted(Client& c, Queue& q, std::vector<std::string>* deferred_logs) {
-    const bool trace_draws = trace && g_trace_draws;
+    auto gap = [&](const char* reason) {
+      if constexpr (trace) {
+        if (!deferred_logs || (g_draw_trace_window.enabled() && trace_gap_shown_)) return;
+        trace_gap_shown_ = true;
+        deferred_logs->push_back(format_log(
+            "trace-gap %s: queue 0x%llx %s", c.name.c_str(), (unsigned long long)q.create.obj_id, reason));
+      }
+    };
     volatile uint8_t* ring = region_ + q.create.submit_offset;
     const uint64_t data = q.create.submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
     if (!data || producer - q.posted_seen > data) {  // an overrun
+      gap("submit overrun");
       q.posted_seen = producer;
       return;
     }
@@ -3474,7 +3648,10 @@ class Host {
       const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
       uint32_t words[2];
       memcpy(words, entry, sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) {
+        gap("invalid submit entry");
+        break;
+      }
       // A command buffer, in the ring or (too large for it) in a block the ring's record names.
       const uint8_t* bytes = nullptr;
       size_t length = 0;
@@ -3490,14 +3667,19 @@ class Host {
             ref.region_offset <= size_ && ref.byte_length <= size_ - ref.region_offset) {
           bytes = const_cast<uint8_t*>(region_ + ref.region_offset);
           length = ref.byte_length;
+        } else {
+          gap("invalid command buffer region");
         }
       }
       if (bytes) {
+        const bool trace_buffer = trace && (g_trace ||
+            (g_draw_trace_window.wants(c.name) && g_draw_trace_window.select(c.name,
+                record_now_ns())));
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
         std::vector<uint8_t> large_record;
         auto& record = length <= kPostedScratchCap ? posted_scratch_ : large_record;
-        if constexpr (trace) {
+        if (trace_buffer) {
           record.resize(length);
           memcpy(record.data(), bytes, length);
           bytes = record.data();
@@ -3511,6 +3693,13 @@ class Host {
         c.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
+        static constexpr size_t kDrawTraceTextCap = 256u << 10;
+        const bool bounded_trace = g_draw_trace_window.enabled();
+        bool text_limited = false;
+        auto append_name = [&](const std::string& name) {
+          if (!bounded_trace) text += name;
+          else text.append(name, 0, kDrawTraceTextCap - std::min(text.size(), kDrawTraceTextCap));
+        };
         uint32_t pass_draws = 0;
         bool in_pass = false;
         uint32_t pipeline_draws = 0;  // the pass's draws when its last pipeline was set
@@ -3523,15 +3712,31 @@ class Host {
           memcpy(&h, bytes + o, sizeof h);
           // The op is the record's, whole: a length past it is a record cut short, and its
           // body is not read.
-          if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
+          if (h.len < sizeof h || h.len % 8 || h.len > length - o) {
+            if (trace_buffer) text += " !invalid-op@" + std::to_string(o);
+            break;
+          }
+          const bool trace_op = trace_buffer && (!bounded_trace || text.size() < kDrawTraceTextCap);
+          const bool trace_draws = trace_op && g_trace_draws;
+          if (trace_buffer && !trace_op && !text_limited) {
+            text += " !trace-text-limit";
+            text_limited = true;
+          }
           if (h.tag == 1) {
             ++c.passes;
-            if constexpr (trace) {
+            if (trace_op) {
               end_pass();
               in_pass = true;
               RgfxRenderPassDesc desc = {};
               RgfxRenderPassColorAttachment color = {};
-              if (h.len >= sizeof h + sizeof desc) memcpy(&desc, record.data() + o + sizeof h, sizeof desc);
+              if (h.len < sizeof h + sizeof desc) {
+                text += " !truncated-render-pass";
+                o += h.len;
+                continue;
+              }
+              memcpy(&desc, record.data() + o + sizeof h, sizeof desc);
+              if (desc.color_count > (h.len - sizeof h - sizeof desc) / sizeof color)
+                text += " !truncated-color-attachments";
               if (desc.color_count && h.len >= sizeof h + sizeof desc + sizeof color)
                 memcpy(&color, record.data() + o + sizeof h + sizeof desc, sizeof color);
               std::pair<uint32_t, uint32_t> wh = {0, 0};
@@ -3546,16 +3751,25 @@ class Host {
                 auto k = kinds_.find(color.texture_obj_id);
                 if (k != kinds_.end() && k->second) kind = k->second;
               }
-              char one[96];
-              if (trace_draws) {  // which texture: the low bits of its object, its format and kind
-                snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)(color.texture_obj_id & 0xffff), format, kind);
+              char one[192];
+              if (trace_draws) {
+                snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)color.texture_obj_id, format, kind);
                 text += one;
+                std::lock_guard<std::mutex> tracing(trace_lock_);
+                if (color.texture_obj_id) text += texture_details_locked(color.texture_obj_id);
               }
               snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", trace_draws ? "" : " ", wh.first, wh.second,
                        color.load_action == 1 ? 'L' : color.load_action == 2 ? 'C' : '-',
                        color.store_action == 1 ? 'S' : color.store_action == 0 ? '-' : 'r',
                        desc.depth.texture_obj_id || desc.stencil.texture_obj_id ? "+ds" : "");
               text += one;
+              if (trace_draws && color.texture_obj_id) {
+                snprintf(one, sizeof one, "[load=%u,store=%u,options=%#x,at=%u:%u:%u,resolve=#%llx@%u:%u:%u]",
+                         color.load_action, color.store_action, color.store_action_options, color.level,
+                         color.slice, color.depth_plane, (unsigned long long)color.resolve_texture_obj_id,
+                         color.resolve_level, color.resolve_slice, color.resolve_depth_plane);
+                text += one;
+              }
               // The pass's other colour attachments, each with its index.
               for (uint32_t i = 1; trace_draws && i < desc.color_count && i < 8; i++) {
                 RgfxRenderPassColorAttachment more = {};
@@ -3565,38 +3779,72 @@ class Host {
                 std::lock_guard<std::mutex> tracing(trace_lock_);
                 auto f = formats_.find(more.texture_obj_id);
                 auto k = kinds_.find(more.texture_obj_id);
-                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%c%c", i, (unsigned long long)(more.texture_obj_id & 0xffff),
+                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%c%c", i, (unsigned long long)more.texture_obj_id,
                          f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?',
                          more.load_action == 1 ? 'L' : more.load_action == 2 ? 'C' : '-',
                          more.store_action == 1 ? 'S' : more.store_action == 0 ? '-' : 'r');
                 text += one;
+                text += texture_details_locked(more.texture_obj_id);
+                snprintf(one, sizeof one, "[load=%u,store=%u,options=%#x,at=%u:%u:%u,resolve=#%llx@%u:%u:%u]",
+                         more.load_action, more.store_action, more.store_action_options, more.level,
+                         more.slice, more.depth_plane, (unsigned long long)more.resolve_texture_obj_id,
+                         more.resolve_level, more.resolve_slice, more.resolve_depth_plane);
+                text += one;
               }
               if (trace_draws) {
                 std::lock_guard<std::mutex> tracing(trace_lock_);
+                snprintf(one, sizeof one, "[flags=%#x,rt=%ux%u,array=%u,raster-samples=%u]",
+                         desc.flags, desc.render_target_width, desc.render_target_height,
+                         desc.render_target_array_length, desc.default_raster_sample_count);
+                text += one;
                 auto attachment = [&](char point, const auto& attached) {
                   if (!attached.texture_obj_id) return;
                   auto format = formats_.find(attached.texture_obj_id);
                   auto kind = kinds_.find(attached.texture_obj_id);
-                  snprintf(one, sizeof one, "+%c#%llx/f%u%c/%c%c@%u:%u:%u", point,
-                           (unsigned long long)(attached.texture_obj_id & 0xffff),
+                  snprintf(one, sizeof one, "+%c#%llx/f%u%c/%c%c@%u:%u:%u[load=%u,store=%u,options=%#x]", point,
+                           (unsigned long long)attached.texture_obj_id,
                            format != formats_.end() ? format->second : 0,
                            kind != kinds_.end() && kind->second ? kind->second : '?',
                            attached.load_action == 1 ? 'L' : attached.load_action == 2 ? 'C' : '-',
                            attached.store_action == 1 ? 'S' : attached.store_action == 0 ? '-' : 'r',
-                           attached.level, attached.slice, attached.depth_plane);
+                           attached.level, attached.slice, attached.depth_plane,
+                           attached.load_action, attached.store_action, attached.store_action_options);
+                  text += one;
+                  text += texture_details_locked(attached.texture_obj_id);
+                  snprintf(one, sizeof one, "[resolve=#%llx@%u:%u:%u]",
+                           (unsigned long long)attached.resolve_texture_obj_id, attached.resolve_level,
+                           attached.resolve_slice, attached.resolve_depth_plane);
                   text += one;
                 };
                 attachment('d', desc.depth);
+                if (desc.depth.texture_obj_id) {
+                  snprintf(one, sizeof one, "[clear-depth-bits=%#llx,filter=%u]",
+                           (unsigned long long)desc.depth.clear_depth_bits, desc.depth.depth_resolve_filter);
+                  text += one;
+                }
                 attachment('s', desc.stencil);
+                if (desc.stencil.texture_obj_id) {
+                  snprintf(one, sizeof one, "[clear-stencil=%u,filter=%u]",
+                           desc.stencil.clear_stencil, desc.stencil.stencil_resolve_filter);
+                  text += one;
+                }
               }
             }
           } else if (h.tag == 2) {
             ++c.computes;
-            if (trace) end_pass(), text += " C";
+            if (trace_op) {
+              end_pass(), text += " C";
+              if (trace_draws && h.len >= sizeof h + sizeof(RgfxComputePassDesc)) {
+                RgfxComputePassDesc desc;
+                memcpy(&desc, record.data() + o + sizeof h, sizeof desc);
+                text += "(flags=" + std::to_string(desc.flags) + ",dispatch-type=" +
+                    std::to_string(desc.dispatch_type) + ")";
+              }
+            }
           } else if (h.tag == 3) {
             ++c.blits;
-            if (trace) end_pass(), text += " B";
-          } else if (trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
+            if (trace_op) end_pass(), text += " B";
+          } else if (trace_op && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
             memcpy(body, record.data() + o + sizeof h, sizeof body);
             char one[80];
@@ -3613,15 +3861,31 @@ class Host {
             if (pass_draws != pipeline_draws) text += "*" + std::to_string(pass_draws - pipeline_draws);
             pipeline_draws = pass_draws;
             char one[40];
-            snprintf(one, sizeof one, " {#%llx:", (unsigned long long)(id & 0xffff));
+            snprintf(one, sizeof one, " {#%llx:", (unsigned long long)id);
             text += one;
-            text += (it != names_.end() ? it->second : std::string("?")) + "}";
+            append_name(it != names_.end() ? it->second : std::string("?"));
+            text += "}@" + std::to_string(pass_draws);
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE && h.len >= sizeof h + 8) {
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
-            char one[32];
-            snprintf(one, sizeof one, " z#%llx", (unsigned long long)(id & 0xffff));
+            char one[256];
+            snprintf(one, sizeof one, " z#%llx@%u", (unsigned long long)id, pass_draws);
             text += one;
+            std::lock_guard<std::mutex> tracing(trace_lock_);
+            auto state = depth_states_.find(id);
+            if (state != depth_states_.end()) {
+              const auto& desc = state->second;
+              snprintf(one, sizeof one,
+                       "(compare=%u,write=%u,front=%u,%u,%u,%u,%#x,%#x,back=%u,%u,%u,%u,%#x,%#x)",
+                       desc.depth_compare, desc.depth_write_enabled,
+                       desc.front.stencil_compare, desc.front.stencil_fail_op, desc.front.depth_fail_op,
+                       desc.front.pass_op, desc.front.read_mask, desc.front.write_mask,
+                       desc.back.stencil_compare, desc.back.stencil_fail_op, desc.back.depth_fail_op,
+                       desc.back.pass_op, desc.back.read_mask, desc.back.write_mask);
+              text += one;
+            } else {
+              text += id ? "(state=?)" : "(state=nil)";
+            }
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && h.len >= sizeof h + 16) {
             uint64_t d[2];  // the texture, the index
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -3630,28 +3894,167 @@ class Host {
             auto f = formats_.find(d[0]);
             char one[96];
             auto k = kinds_.find(d[0]);
-            snprintf(one, sizeof one, " t%llu=#%llx:%ux%u/f%u%c", (unsigned long long)d[1], (unsigned long long)(d[0] & 0xffff),
+            snprintf(one, sizeof one, " t%llu=#%llx:%ux%u/f%u%c@%u", (unsigned long long)d[1], (unsigned long long)d[0],
                      it != sizes_.end() ? it->second.first : 0, it != sizes_.end() ? it->second.second : 0,
-                     f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?');
+                     f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?', pass_draws);
             text += one;
+            text += texture_details_locked(d[0]);
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES ||
+                                    h.tag == RGFX_OP_COMPUTE_SET_TEXTURES) && h.len >= sizeof h + 16) {
+            RgfxOpBindRange range;
+            memcpy(&range, record.data() + o + sizeof h, sizeof range);
+            const uint64_t available = (h.len - sizeof h - sizeof range) / sizeof(RgfxTextureBinding);
+            for (uint64_t index = 0; index < range.length && index < available &&
+                 (!bounded_trace || text.size() < kDrawTraceTextCap); ++index) {
+              RgfxTextureBinding binding;
+              memcpy(&binding, record.data() + o + sizeof h + sizeof range + index * sizeof binding, sizeof binding);
+              char one[128];
+              snprintf(one, sizeof one, " %ct%llu=#%llx@%u",
+                       h.tag == RGFX_OP_COMPUTE_SET_TEXTURES ? 'c' : 'f',
+                       (unsigned long long)(range.location + index), (unsigned long long)binding.texture_obj_id, pass_draws);
+              text += one;
+              std::lock_guard<std::mutex> tracing(trace_lock_);
+              auto size = sizes_.find(binding.texture_obj_id);
+              auto format = formats_.find(binding.texture_obj_id);
+              auto kind = kinds_.find(binding.texture_obj_id);
+              snprintf(one, sizeof one, ":%ux%u/f%u%c",
+                       size != sizes_.end() ? size->second.first : 0,
+                       size != sizes_.end() ? size->second.second : 0,
+                       format != formats_.end() ? format->second : 0,
+                       kind != kinds_.end() && kind->second ? kind->second : '?');
+              text += one;
+              text += texture_details_locked(binding.texture_obj_id);
+            }
+            if (range.length > available) text += " !truncated-texture-range";
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES ||
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES ||
+                                    h.tag == RGFX_OP_COMPUTE_SET_SAMPLER_STATES ||
+                                    h.tag == RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS ||
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS ||
+                                    h.tag == RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS) &&
+                     h.len >= sizeof h + sizeof(RgfxOpBindRange)) {
+            RgfxOpBindRange range;
+            memcpy(&range, record.data() + o + sizeof h, sizeof range);
+            const bool clamped = h.tag == RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS ||
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS ||
+                h.tag == RGFX_OP_COMPUTE_SET_SAMPLER_STATES_LOD_CLAMPS;
+            const size_t stride = clamped ? sizeof(RgfxSamplerLodBinding) : sizeof(RgfxSamplerBinding);
+            const uint64_t available = (h.len - sizeof h - sizeof range) / stride;
+            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES ||
+                h.tag == RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS ? 'v' :
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES ||
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS ? 'f' : 'c';
+            for (uint64_t index = 0; index < range.length && index < available &&
+                 (!bounded_trace || text.size() < kDrawTraceTextCap); ++index) {
+              RgfxSamplerLodBinding binding = {};
+              memcpy(&binding, record.data() + o + sizeof h + sizeof range + index * stride, stride);
+              char one[128];
+              snprintf(one, sizeof one, " %cs%llu=#%llx@%u", stage, (unsigned long long)(range.location + index),
+                       (unsigned long long)binding.sampler_obj_id, pass_draws);
+              text += one;
+              {
+                std::lock_guard<std::mutex> tracing(trace_lock_);
+                text += sampler_details_locked(binding.sampler_obj_id);
+              }
+              if (clamped) {
+                snprintf(one, sizeof one, "[clamp-bits=%#x,%#x]", binding.lod_min_clamp_bits, binding.lod_max_clamp_bits);
+                text += one;
+              }
+            }
+            if (range.length > available) text += " !truncated-sampler-range";
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ||
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER ||
+                                    h.tag == RGFX_OP_COMPUTE_SET_BUFFER) && h.len >= sizeof h + sizeof(RgfxOpSetBuffer)) {
+            RgfxOpSetBuffer binding;
+            memcpy(&binding, record.data() + o + sizeof h, sizeof binding);
+            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER ? 'v' :
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER ? 'f' : 'c';
+            char one[128];
+            snprintf(one, sizeof one, " %cb%llu=#%llx+%llu@%u", stage, (unsigned long long)binding.index,
+                     (unsigned long long)binding.buffer_obj_id, (unsigned long long)binding.offset, pass_draws);
+            text += one;
+            std::lock_guard<std::mutex> tracing(trace_lock_);
+            text += buffer_details_locked(binding.buffer_obj_id, binding.offset);
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS ||
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS ||
+                                    (g_draw_trace_window.enabled() && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS)) &&
+                     h.len >= sizeof h + sizeof(RgfxOpBindRange)) {
+            RgfxOpBindRange range;
+            memcpy(&range, record.data() + o + sizeof h, sizeof range);
+            const uint64_t available = (h.len - sizeof h - sizeof range) / sizeof(RgfxBufferBinding);
+            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFERS ? 'v' :
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS ? 'f' : 'c';
+            for (uint64_t index = 0; index < range.length && index < available &&
+                 (!bounded_trace || text.size() < kDrawTraceTextCap); ++index) {
+              RgfxBufferBinding binding;
+              memcpy(&binding, record.data() + o + sizeof h + sizeof range + index * sizeof binding, sizeof binding);
+              char one[128];
+              snprintf(one, sizeof one, " %cb%llu=#%llx+%llu@%u", stage, (unsigned long long)(range.location + index),
+                       (unsigned long long)binding.buffer_obj_id, (unsigned long long)binding.offset, pass_draws);
+              text += one;
+              std::lock_guard<std::mutex> tracing(trace_lock_);
+              text += buffer_details_locked(binding.buffer_obj_id, binding.offset);
+            }
+            if (range.length > available) text += " !truncated-buffer-range";
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET ||
+                                    h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET ||
+                                    h.tag == RGFX_OP_COMPUTE_SET_BUFFER_OFFSET) &&
+                     h.len >= sizeof h + sizeof(RgfxOpSetBufferOffset)) {
+            RgfxOpSetBufferOffset binding;
+            memcpy(&binding, record.data() + o + sizeof h, sizeof binding);
+            const char stage = h.tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET ? 'v' :
+                h.tag == RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET ? 'f' : 'c';
+            text += " " + std::string(1, stage) + "b-offset[" + std::to_string(binding.index) + "]=" +
+                std::to_string(binding.offset) + "@" + std::to_string(pass_draws);
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
             uint64_t d[4];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             char one[96];
-            snprintf(one, sizeof one, " s%llu,%llu+%llux%llu", (unsigned long long)d[0], (unsigned long long)d[1],
-                     (unsigned long long)d[2], (unsigned long long)d[3]);
+            snprintf(one, sizeof one, " s%llu,%llu+%llux%llu@%u", (unsigned long long)d[0], (unsigned long long)d[1],
+                     (unsigned long long)d[2], (unsigned long long)d[3], pass_draws);
             text += one;
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
+          } else if (trace_draws && (h.tag == RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION ||
+                                    h.tag == RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION) && h.len >= sizeof h + 8) {
+            uint64_t action;
+            memcpy(&action, record.data() + o + sizeof h, sizeof action);
+            text += std::string(h.tag == RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION ? " depth-store=" : " stencil-store=") +
+                std::to_string(action) + "@" + std::to_string(pass_draws);
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_COLOR_STORE_ACTION && h.len >= sizeof h + 16) {
+            RgfxOpSetColorStoreAction action;
+            memcpy(&action, record.data() + o + sizeof h, sizeof action);
+            text += " color-store[" + std::to_string(action.color_attachment_index) + "]=" +
+                std::to_string(action.store_action) + "@" + std::to_string(pass_draws);
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE && h.len >= sizeof h + 8) {
+            RgfxOpSetStencilFrontReferenceValue refs;
+            memcpy(&refs, record.data() + o + sizeof h, sizeof refs);
+            text += " stencil-ref=" + std::to_string(refs.front_reference_value) + "," +
+                std::to_string(refs.back_reference_value) + "@" + std::to_string(pass_draws);
+          } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_VIEWPORT && h.len >= sizeof h + 48) {
+            double viewport[6];
+            memcpy(viewport, record.data() + o + sizeof h, sizeof viewport);
+            char one[256];
+            snprintf(one, sizeof one, " viewport@%u(%.17g,%.17g,%.17g,%.17g,%.17g,%.17g)", pass_draws,
+                     viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]);
+            text += one;
+          } else if (trace_op && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // A compute encoder's kernel, the textures it is given and what it dispatches.
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
             std::lock_guard<std::mutex> tracing(trace_lock_);
             auto it = names_.find(id);
             kernel = it != names_.end() ? it->second : std::string("?");
-            text += "[" + kernel + "]";
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
-            uint64_t id;
-            memcpy(&id, record.data() + o + sizeof h, sizeof id);
+            text += "[";
+            append_name(kernel);
+            text += "]";
+            if (trace_draws) {
+              char one[48];
+              snprintf(one, sizeof one, "[pipeline=#%llx]", (unsigned long long)id);
+              text += one;
+            }
+          } else if (trace_op && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
+            uint64_t binding[2];
+            memcpy(binding, record.data() + o + sizeof h, sizeof binding);
+            const uint64_t id = binding[0];
             std::lock_guard<std::mutex> tracing(trace_lock_);
             auto it = sizes_.find(id);
             auto f = formats_.find(id);
@@ -3660,18 +4063,20 @@ class Host {
                      it != sizes_.end() ? it->second.second : 0, f != formats_.end() ? f->second : 0);
             text += one;
             if (trace_draws) {
-              snprintf(one, sizeof one, "#%llx", (unsigned long long)(id & 0xffff));
+              snprintf(one, sizeof one, "#%llx[slot=%llu]", (unsigned long long)id, (unsigned long long)binding[1]);
               text += one;
+              text += texture_details_locked(id);
             }
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
+          } else if (trace_op && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " block" + std::to_string(d[0]) + "x" + std::to_string(d[1]);
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
+          } else if (trace_op && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " mem" + std::to_string(d[0]);
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
+          } else if (trace_op && !g_draw_trace_window.enabled() &&
+                     h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
             // The kernel's uniforms as the client has them now: the first few of each kernel.
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -3695,16 +4100,34 @@ class Host {
               }
               say("uniforms of %s at index %llu:%s", kernel.c_str(), (unsigned long long)(d[0] + k), all.c_str());
             }
-          } else if (trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
+          } else if (trace_op && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
                      h.len >= sizeof h + 48) {
             uint64_t d[6];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
-            char one[80];
-            snprintf(one, sizeof one, " %s%llux%llu*%llux%llu", h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS ? "grid" : "groups",
-                     (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
+            char one[160];
+            snprintf(one, sizeof one, " %s%llux%llux%llu*%llux%llux%llu",
+                     h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS ? "grid" : "groups",
+                     (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
+                     (unsigned long long)d[3], (unsigned long long)d[4], (unsigned long long)d[5]);
             text += one;
             ++c.dispatches;
-          } else if (trace && h.tag == 8) {
+          } else if (trace_op && h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS_INDIRECT &&
+                     h.len >= sizeof h + sizeof(RgfxComputeOpDispatchThreadgroupsIndirect)) {
+            RgfxComputeOpDispatchThreadgroupsIndirect dispatch;
+            memcpy(&dispatch, record.data() + o + sizeof h, sizeof dispatch);
+            char one[192];
+            snprintf(one, sizeof one, " groups-indirect=#%llx+%llu*%llux%llux%llu(grid=?)",
+                     (unsigned long long)dispatch.indirect_buffer_obj_id, (unsigned long long)dispatch.indirect_buffer_offset,
+                     (unsigned long long)dispatch.threads_width, (unsigned long long)dispatch.threads_height,
+                     (unsigned long long)dispatch.threads_depth);
+            text += one;
+            ++c.dispatches;
+          } else if (trace_op && (h.tag == RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT ||
+                                 h.tag == RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER ||
+                                 h.tag == RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER ||
+                                 h.tag == RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT)) {
+            text += " icb-op=" + std::to_string(h.tag) + "(commands=?)";
+          } else if (trace_op && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
             ++c.draws, ++pass_draws;
@@ -3713,7 +4136,9 @@ class Host {
           }
           o += h.len;
         }
-        if constexpr (trace) {
+        if (trace_buffer) {
+          if (bounded_trace && text.size() >= kDrawTraceTextCap && !text_limited)
+            text += " !trace-text-limit";
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
@@ -3722,9 +4147,10 @@ class Host {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             posted_text_[{q.create.obj_id, seqno}] = posted;
           }
-          if (trace_draws && deferred_logs)
+          if (g_trace_draws && deferred_logs)
             deferred_logs->push_back(format_log(
-                "cb %s: seq %llu posted:%s", c.name.c_str(), (unsigned long long)seqno, posted.c_str()));
+                "cb %s: seq %llu posted:%s [queue=0x%llx]", c.name.c_str(),
+                (unsigned long long)seqno, posted.c_str(), (unsigned long long)q.create.obj_id));
         }
       }
       at += words[1];
@@ -5381,10 +5807,17 @@ class Host {
   std::unordered_map<uint64_t, std::string> names_;  // a compute pipeline's function, by its object
   std::unordered_map<uint64_t, uint32_t> formats_;   // a texture's pixel format
   std::unordered_map<uint64_t, char> kinds_;         // how a texture was made (note_texture)
+  std::unordered_map<uint64_t, RgfxDepthStencilCreate> depth_states_;
+  std::unordered_map<uint64_t, RgfxTextureDescriptor> texture_descriptors_;
+  std::unordered_map<uint64_t, RgfxTextureView> texture_views_;
+  std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> texture_backings_;
+  std::unordered_map<uint64_t, uint64_t> buffer_lengths_;
+  std::unordered_map<uint64_t, std::pair<RgfxSamplerCreate, RgfxSamplerCreateExt>> sampler_descriptors_;
   std::unordered_map<uint64_t, uint64_t> where_;     // a heap's or a buffer's place in the region
   std::unordered_map<std::string, int> shown_;       // how often a kernel's uniforms were printed
   std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;  // (queue, seqno): what a buffer holds
   uint64_t trace_base_ns_ = 0;
+  bool trace_gap_shown_ = false;
   // The batched submits this host offers the bundle (--no-batch: none), kRgfxKextFeature bits.
   const uint64_t batch_features_ = g_batch ? kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish : 0;
   uint64_t produced_ = 0;
@@ -6086,6 +6519,13 @@ int main(int argc, char** argv) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--trace-draws-window")) {
+      if (arg + 3 >= argc || !g_draw_trace_window.configure(argv[arg + 1], argv[arg + 2], argv[arg + 3])) {
+        fprintf(stderr, "gpu-host: --trace-draws-window takes COMM DELAY_SECONDS(0..3600) BUFFERS(1..64)\n");
+        return 2;
+      }
+      arg += 3;
+      g_trace_draws = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-frames")) {
       g_trace_frames = true;
     } else if (!strcmp(argv[arg], "--trace-pipelines")) {
@@ -6122,10 +6562,15 @@ int main(int argc, char** argv) {
       break;
     }
   }
+  if (g_draw_trace_window.enabled() && (g_trace || g_trace_pipelines)) {
+    fprintf(stderr, "gpu-host: --trace-draws-window cannot be combined with --trace, --trace-draws or --trace-pipelines\n");
+    return 2;
+  }
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
+            "                [--trace-draws-window COMM DELAY_SECONDS BUFFERS]\n"
             "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -6135,7 +6580,9 @@ int main(int argc, char** argv) {
             "  --trace-pipelines  log pipeline object IDs and shader names at creation for device-loss reports\n"
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
-            "                   textures; every texture with the low bits of its object\n"
+            "                   textures; every texture with its full object ID\n"
+            "  --trace-draws-window COMM DELAY_SECONDS BUFFERS  trace at most 64 command buffers from one\n"
+            "                   exact process name after a 0..3600 second delay; no buffer contents\n"
             "  --trace-frames   display request stages in monotonic ns, including failed copies\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"

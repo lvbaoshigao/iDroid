@@ -515,19 +515,59 @@ never completes. It does not trace draws or identify which instruction faulted.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets and its ID, with `*N` for the draws made with it, the scissors,
-fragment textures and every colour, depth and stencil attachment. Depth/stencil attachments
-also name their mip level, slice and depth plane; `z#ID` names the selected depth/stencil
-state. A pass reads
+fragment textures and every colour, depth and stencil attachment. Object IDs are complete,
+not their low 16 bits. Attachments include subresources, raw load/store/options, depth clear
+bits, stencil clears and resolve targets. `z#ID@N` names the selected depth/stencil state,
+its comparison/write settings and the number of draws already seen at that change. The
+same draw ordinal accompanies pipeline, binding, viewport and scissor changes. Late store
+changes and stencil references are recorded separately. Command buffers name their queue
+and completion status. Compute dispatches include all three grid and threadgroup dimensions;
+compute texture bindings include slot numbers and array/sample descriptors. Indirect
+dispatches identify their argument buffer without reading it; ICB execution is marked
+explicitly as opaque rather than implying that it executes no commands. Vertex, fragment
+and compute sampler bindings name the full object ID, raw filter/address/flags, LOD clamps
+and optional reduction/bias fields; `flags` bit 0 is normalized coordinates. Per-binding
+LOD overrides are recorded separately as their float bits. A pass reads
 
 ```
 #68/f80i+1#69/f115p/--+2#6a/f55p/-- R1170x2532/LS {#70:fixed_frag_lph_cph} s0,0+1170x2532*4 …
 ```
 
 — colour 0 is object `#68`, pixel format 80, made from an IOSurface (`i`), loaded and
-stored; colours 1 and 2 are Private textures (`p`) of formats 115 and 55 that the pass
+stored; colours 1 and 2 are independently created textures (`p`) of formats 115 and 55 that the pass
 neither loads nor stores. The letter after a texture's format says how it was made: `p`
 on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurface's,
 `m` managed, `s` shared, `x` a shared one opened, `v` a view; upper case for Memoryless.
+In particular `p` does not distinguish Private from Shared storage; use the descriptor's
+`options` for that distinction. The example omits the extra descriptor fields for brevity.
+
+For a bounded, metadata-only diagnostic on a future host start, use
+`--trace-draws-window COMM DELAY_SECONDS BUFFERS` instead of `--trace-draws`. `COMM` must
+exactly match the process name reported by gpu-host (Linux `comm`, not a bundle ID). The
+window locks to the first matching peer and starts its delay at that peer's first observed
+command buffer. After 0–3600 seconds it records at most 1–64 command buffers across that
+peer's queues, then stops automatically. It does not start again for a new peer. For
+example, `--trace-draws-window minecraftpe 90 16` records sixteen buffers after a ninety-second
+delay; this is not guaranteed to coincide with entering a world. Confirm the selected
+buffers actually contain the affected scene before interpreting an absent pass.
+
+The bounded mode rejects combination with `--trace`, `--trace-draws` or `--trace-pipelines`,
+does not dereference bound buffer memory or output uniform values, and caps each command-buffer description at about
+256 KiB with an explicit `!trace-text-limit` marker. Selection precedes command-buffer
+snapshotting; other clients and the waiting/finished parts of the window use ordinary
+counter-only scans. The selected command record is copied for stable parsing. The bundle
+implements `set*Bytes:` as upload-buffer bindings, not inline shader constants in that
+record; neither these uploads nor other bound buffers are copied or decoded by the
+bounded diagnostic. Resource descriptors are retained from creation, including batch
+submits, so a delayed window does not require printing all startup activity. A missing
+descriptor/state is printed as `?`. Invalid ring entries, command-region references,
+operation lengths and render-pass headers have gap/truncation markers; unsupported
+operations and short bodies of other operations are not reconstructed. Do not treat a
+truncated or incomplete trace as a complete resource graph. This remains submission-side metadata,
+not proof of depth pixels, uniform values, execution correctness or shader output. It
+does not add GPU commands or waits and does not enable itself. Changing host arguments
+requires a later host start; do not restart a running game merely to activate it. Leave
+all tracing off for normal play and timing comparisons.
 
 `--env NAME=VALUE` sets an environment variable before the library is loaded, for the
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
