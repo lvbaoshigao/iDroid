@@ -99,6 +99,7 @@ public class MainActivity extends Activity {
     private GestureBlocker gestureBlocker;
     private GestureSystemBars gestureSystemBars;
     private GestureTouchDispatcher capturedInput;
+    private GestureTouchStream capturedStream;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -630,13 +631,15 @@ public class MainActivity extends Activity {
         if (phone && Build.VERSION.SDK_INT >= 29) {
             gestureSystemBars = new GestureSystemBars(getWindow());
             capturedInput = new GestureTouchDispatcher(findViewById(android.R.id.content), panel);
+            capturedStream = new GestureTouchStream(this::capturedTouch);
             gestureBlocker = new GestureBlocker(this, () -> {
+                capturedStream.cancel();
                 capturedInput.cancel();
                 panel.cancelTouches();
                 gestureSystemBars.setBlocked(androidGesturesBlocked());
                 applyImmersiveMode();
                 panel.refreshGestureExclusion();
-            }, this::capturedTouch);
+            }, capturedStream::monitor);
         }
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -1032,9 +1035,12 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
-        // The root monitor supplies the complete stream; ignore the original window events,
-        // including InputDispatcher's CANCEL when the monitor takes ownership of a gesture.
-        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) return true;
+        // Either channel can be canceled when Android or a ROM redirects the gesture. Merge
+        // their surviving copies once, bypassing DecorView's own system-gesture interception.
+        if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) {
+            capturedStream.window(e);
+            return true;
+        }
         return dispatchGuestTouch(e);
     }
 
@@ -2303,6 +2309,7 @@ public class MainActivity extends Activity {
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
         if (gestureBlocker != null) { gestureBlocker.stop(); gestureBlocker = null; }
+        if (capturedStream != null) { capturedStream.cancel(); capturedStream = null; }
         if (capturedInput != null) { capturedInput.cancel(); capturedInput = null; }
         if (gestureSystemBars != null) { gestureSystemBars.setBlocked(false); gestureSystemBars = null; }
         if (panel != null) panel.cancelGuestLock();

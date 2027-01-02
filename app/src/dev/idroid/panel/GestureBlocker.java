@@ -30,6 +30,9 @@ final class GestureBlocker {
     // A shortcut pauses capture for this app process; it never removes the user's opt-in.
     // Keep this across activity recreation so the same keys can always capture again.
     private static boolean restored;
+    // Focus changes can restart capture repeatedly. Announce only a new user request or
+    // this process's first successful capture, including across activity recreation.
+    private static boolean announceBlocked = true;
 
     private final Activity activity;
     private final SharedPreferences prefs;
@@ -85,6 +88,7 @@ final class GestureBlocker {
             return;
         }
         restored = false;
+        announceBlocked = on;
         prefs(c).edit().putBoolean(ENABLED, on).apply();
         for (GestureBlocker g : live) {
             g.keys.cancel();
@@ -112,6 +116,7 @@ final class GestureBlocker {
                     : R.string.android_gestures_block_progress, remaining));
         } else {
             restored = restore;
+            announceBlocked = !restore;
             for (GestureBlocker g : live) {
                 g.keys.cancel();
                 g.reconcile();
@@ -123,6 +128,7 @@ final class GestureBlocker {
     void focus(boolean focused) {
         if (this.focused != focused) keys.cancel();
         this.focused = focused;
+        if (!focused) cancelToast();
         reconcile();
     }
 
@@ -152,6 +158,19 @@ final class GestureBlocker {
         if (toast != null) toast.cancel();
         toast = Toast.makeText(activity, text, Toast.LENGTH_SHORT);
         toast.show();
+    }
+
+    private void cancelToast() {
+        if (toast != null) { toast.cancel(); toast = null; }
+    }
+
+    private void applied(Helper h, int session) {
+        if (helper != h || requested != session || !wanted()) return;
+        setBlocked(session > 0);
+        if (blocked && announceBlocked) {
+            announceBlocked = false;
+            show(activity.getString(R.string.android_gestures_blocked));
+        }
     }
 
     private void start() {
@@ -209,11 +228,7 @@ final class GestureBlocker {
             while (true) {
                 int type = in.readInt(), session = in.readInt();
                 if (type == GestureBlockProtocol.APPLIED) {
-                    main.post(() -> {
-                        if (helper != h || requested != session || !wanted()) return;
-                        setBlocked(session > 0);
-                        if (blocked) show(activity.getString(R.string.android_gestures_blocked));
-                    });
+                    main.post(() -> applied(h, session));
                 } else if (type == GestureBlockProtocol.MOTION) {
                     byte[] bytes = GestureBlockProtocol.readEvent(in);
                     Parcel parcel = Parcel.obtain();
@@ -281,7 +296,7 @@ final class GestureBlocker {
         prefs.unregisterOnSharedPreferenceChangeListener(preferences);
         live.remove(this);
         closeHelper();
-        if (toast != null) toast.cancel();
+        cancelToast();
     }
 
     private static final class Helper {

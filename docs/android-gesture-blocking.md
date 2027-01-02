@@ -53,20 +53,22 @@ application. A separate, explicitly opted-in UID-0 process uses these Google int
   [InputMonitor](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputMonitor.java),
   [InputEventReceiver](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/InputEventReceiver.java)
   and [InputDispatcher](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/dispatcher/InputDispatcher.cpp)
-  supply processed touch events and pointer ownership. The helper claims each pointer on
-  DOWN/POINTER_DOWN before a system gesture recognizer claims the gesture.
+  supply processed touch events and pointer ownership. The helper requests ownership once on
+  DOWN; subsequent pointers inherit it. InputManager documents that pilfering targets the
+  current stream when the request reaches the dispatcher; a completed tap or another
+  recognizer can win that race. Pilfering alone cannot guarantee that rapid successive
+  swipes stay out of Android.
 - [StatusBarManager](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/app/StatusBarManager.java),
   [IStatusBarService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/com/android/internal/statusbar/IStatusBarService.aidl)
   and [StatusBarManagerService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/statusbar/StatusBarManagerService.java)
   define per-user disable flags and the Binder token that owns them.
-  Home and Recents stay enabled in system policy: their touch gestures are blocked by
-  the input monitor. On the inspected HyperOS device, disabling Home/Recents made the
-  launcher redirect a bottom-edge DOWN to the activity and cancel ordinary gesture
-  monitors before the helper could claim the stream. The helper received DOWN/CANCEL
-  while the activity retained the touch; the app intentionally discards that duplicate
-  window stream during capture. The helper leaves those policy flags clear and uses touch
-  ownership without changing coordinates or sending two input streams to iOS. Notification
-  shade and Quick Settings restrictions remain owned by the helper's Binder token.
+  Home and Recents are disabled in system policy as well as captured by the monitor, so
+  missing a pilfer request does not leave the launcher free to navigate. On the inspected
+  HyperOS device, these restrictions make the launcher redirect a bottom-edge DOWN to the
+  activity and cancel ordinary gesture monitors before the helper can claim the stream.
+  The helper receives DOWN/CANCEL while the activity retains the touch. GestureTouchStream
+  now accepts that surviving window copy instead of dropping it. Notification shade and
+  Quick Settings restrictions use the same helper-owned Binder token.
 
 Input API signatures are compiled from app/hidden-api/android/view; Android supplies their
 implementations. No AOSP implementation code is bundled.
@@ -78,11 +80,24 @@ APK as its class path, only while the enabled iOS activity has focus in full scr
 helper checks that its UID is zero. Private stdin/stdout pipes carry session commands,
 acknowledgments and MotionEvent parcels. Parcels stay on the same Android device, keeping
 its touch calibration, rotation, pointer IDs and history. Session numbers and helper
-identity reject stale events and late startup results. The app drops the original window
-touch/stylus stream and dispatches captured events to its content hierarchy once, keeping
-buttons and overlays available. It skips DecorView, whose Android back-gesture interception
-still runs on manually delivered events. If the initial DOWN misses the content (for example,
-at a temporarily inset bottom edge), the panel owns that complete gesture, including its
+identity reject stale events and late startup results. GestureTouchStream merges the window
+and monitor copies on the app's main thread using the device ID, gesture down time, pointer
+transition ordinal and sample time. Either channel can supply the next sample; a CANCEL on
+one channel does not terminate the surviving copy. Complete old gestures arriving through
+a delayed helper pipe cannot replay input or cancel a newer gesture. Duplicate pointer
+transitions are dropped even when several share a timestamp. Pointer changes and UP are
+accepted even if Android's preceding resampled MOVE predicted a later timestamp. Fresh MOVE
+history is kept; overlapping batches use their newest sample to avoid replaying old finger
+positions. Both
+channels canceling, loss of focus or changing modes cancels guest input once. A canceled
+copy whose counterpart has not arrived remains pending until the other copy, a new gesture
+or session cancellation; a timer cannot establish ordering across the two input channels.
+
+The merged stream goes to the content hierarchy once, keeping buttons and overlays available.
+Window coordinates are translated back to display space first. Dispatch skips DecorView,
+whose Android back-gesture interception still runs on manually delivered events. If the
+initial DOWN misses the content (for example, at a temporarily inset bottom edge), the panel
+owns that complete gesture, including its
 MOVE history, additional pointers and final UP/CANCEL. Coordinates are translated from the
 display to the chosen view without modifying the original event. Mode changes cancel that
 view's active gesture. Android predictive-back callbacks cannot inject synthetic contacts
@@ -103,6 +118,8 @@ heartbeats for about five seconds, or if a helper operation stalls for that long
 an event write blocked because the app stops consuming events. Refused root, unavailable
 interfaces, invalid frames or a dead helper restore
 navigation, clear the opt-in and report failure. The power menu remains available.
+The success Toast is shown after the initial or explicitly requested capture is acknowledged.
+Automatic focus recovery does not repeat it, and focus loss cancels a visible Toast.
 
 ## Validation
 
@@ -119,9 +136,11 @@ pointer metadata and history, button ownership, cancellation and repeated recove
 across activity recreation against the production dispatcher and capture controller.
 test_gesture_server.py exercises the production helper with a simulated launcher that
 redirects bottom-edge input when Home or Recents are disabled, along with pointer capture,
-status-bar restrictions and session cleanup. This fixture cannot establish ROM compatibility.
-Device logs establish the failure path; successful capture with these policy flags clear
-still requires device verification with a new APK using the checks below.
+status-bar restrictions and session cleanup. test_gesture_stream.py interleaves both channels
+around redirected gestures, delayed helper input across 50 successive swipes, equal-time
+pointer transitions, duplicate samples and cancellation. These fixtures cannot establish ROM
+compatibility. Device logs establish the redirect path; the combined policy and window-stream
+fix still requires device verification with a new APK using the checks below.
 
 On each supported rooted device, also check:
 
@@ -135,7 +154,9 @@ On each supported rooted device, also check:
    setting. Check the ROM's screenshot combination and iOS screenshots.
    Repeated top/bottom swipes must not reveal a bar background or intercept iOS's gesture.
    Check iOS's own Home indicator separately from the Android navigation bar, which capture
-   intentionally hides. Repeated Control Center and Home swipes must not crash the app.
+   intentionally hides. Repeated Control Center and Home swipes must not crash the app or
+   leave for Android Home, including rapid upward swipes before the previous animation
+   finishes. Home/Recents restrictions must remain set throughout capture.
    Restore navigation with the shortcut, recreate the activity, then repeat the shortcut:
    it must request capture again, with the Settings switch still on throughout.
 4. Settings, permission dialogs, another app, the lock screen, picture in picture and split

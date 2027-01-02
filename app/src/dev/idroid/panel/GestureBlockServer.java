@@ -26,7 +26,7 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 /**
  * Opt-in UID-0 input monitor. AOSP InputManager.monitorGestureInput / InputMonitor.pilferPointers
- * take the original, Android-calibrated touch stream before SystemUI's gesture recognizers do.
+ * observe the Android-calibrated touch stream and request ownership from other recognizers.
  * IStatusBarService disableForUser/disable2ForUser use this process's own death-tracked Binder
  * token; neither global settings nor another caller's restrictions are changed.
  *
@@ -57,10 +57,10 @@ public final class GestureBlockServer {
         Class<?> api = Class.forName("com.android.internal.statusbar.IStatusBarService");
         disable = api.getMethod("disableForUser", int.class, IBinder.class, String.class, int.class);
         disable2 = api.getMethod("disable2ForUser", int.class, IBinder.class, String.class, int.class);
-        // Home/Recents are blocked by pilfering the touch stream. Disabling them in system
-        // policy makes some launchers redirect bottom-edge input to the app and cancel the
-        // monitor before it can claim the gesture, leaving the guest with only DOWN/CANCEL.
-        flags = flags("DISABLE_EXPAND", "DISABLE_BACK", "DISABLE_SEARCH",
+        // Pilfering races other gesture recognizers, especially on rapid successive swipes.
+        // Keep Home/Recents disabled as well. ROMs may redirect that stream to the window;
+        // GestureTouchStream merges it with the monitor instead of losing the guest gesture.
+        flags = flags("DISABLE_EXPAND", "DISABLE_HOME", "DISABLE_RECENT", "DISABLE_BACK", "DISABLE_SEARCH",
                 "DISABLE_NOTIFICATION_ICONS", "DISABLE_NOTIFICATION_ALERTS", "DISABLE_SYSTEM_INFO", "DISABLE_CLOCK");
         flags2 = flags("DISABLE2_QUICK_SETTINGS", "DISABLE2_NOTIFICATION_SHADE", "DISABLE2_SYSTEM_ICONS");
     }
@@ -98,8 +98,9 @@ public final class GestureBlockServer {
                     try {
                         if (event instanceof MotionEvent && GestureBlockProtocol.capturesSource(event.getSource())) {
                             MotionEvent motion = (MotionEvent) event;
-                            if (motion.getActionMasked() == MotionEvent.ACTION_DOWN
-                                    || (capturing && motion.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN)) {
+                            if (motion.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                                // AOSP applies this to later pointers in the same gesture too.
+                                // Extra asynchronous requests can arrive during the next swipe.
                                 monitor.pilferPointers();
                                 capturing = true;
                             }

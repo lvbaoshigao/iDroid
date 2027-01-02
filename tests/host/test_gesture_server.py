@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Replay root capture against a framework peer that can redirect disabled navigation."""
+"""Replay capture restrictions and ROM redirects; the app merges the surviving window copy."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -185,6 +185,8 @@ public final class GestureServerReplay {
         check((bar.first.get(bar.helperToken)&StatusBarManager.DISABLE_EXPAND)!=0,"notification expansion was left enabled");
         int shades=StatusBarManager.DISABLE2_QUICK_SETTINGS | StatusBarManager.DISABLE2_NOTIFICATION_SHADE;
         check((bar.second.get(bar.helperToken)&shades)==shades,"control center restrictions were lost");
+        int navigation=StatusBarManager.DISABLE_HOME | StatusBarManager.DISABLE_RECENT;
+        check((bar.first.get(bar.helperToken)&navigation)==navigation,"Home/Recents can escape a delayed pilfer");
         first.emit(event(TOUCH,MotionEvent.ACTION_MOVE,1,0));
         first.emit(event(MOUSE,MotionEvent.ACTION_DOWN,1,0));
         check(output.size()==0 && first.pilfers==0 && receiver.finished==2 && receiver.handled==0,
@@ -192,9 +194,14 @@ public final class GestureServerReplay {
         MotionEvent[] bottom={event(TOUCH,0,1,1),event(TOUCH,2,1,2),event(TOUCH,5,2,3),
                 event(TOUCH,2,2,4),event(TOUCH,6,2,5),event(TOUCH,1,1,6)};
         first.bottomGesture(bottom);
+        frames(7,bottom[0],event(TOUCH,MotionEvent.ACTION_CANCEL,1,-1));
+        check(first.pilfers==1 && receiver.finished==4 && receiver.handled==2,"redirected stream was not finished");
+        // Other frameworks retain the monitor stream. Both paths use the same restrictions;
+        // GestureTouchStream's separate replay covers the window copy on redirected ROMs.
+        for(MotionEvent event:bottom) first.emit(event);
         frames(7,bottom);
-        check(first.pilfers==2,"capture did not claim initial and added pointers");
-        check(receiver.finished==8 && receiver.handled==6,"captured input was not finished once");
+        check(first.pilfers==2,"capture must request ownership once per gesture");
+        check(receiver.finished==10 && receiver.handled==8,"captured input was not finished once");
         first.emit(event(TOUCH,MotionEvent.ACTION_MOVE,1,7));
         frames(7);
         MotionEvent[] canceled={event(STYLUS,0,1,8),event(STYLUS,2,1,9),event(STYLUS,3,1,10)};
@@ -205,8 +212,9 @@ public final class GestureServerReplay {
         session(helper,8);
         InputMonitor second=InputManagerGlobal.latest; InputEventReceiver secondReceiver=second.channel.receiver;
         check(first.disposed && receiver.disposed && second!=first,"session replacement leaked its input channel");
+        check((bar.first.get(bar.helperToken)&navigation)==navigation,"new session lost navigation restrictions");
         MotionEvent[] next={event(TOUCH,0,1,12),event(TOUCH,1,1,13)};
-        second.bottomGesture(next); frames(8,next);
+        second.bottomGesture(next); frames(8,next[0],event(TOUCH,MotionEvent.ACTION_CANCEL,1,-1));
         session(helper,0);
         check(second.disposed && secondReceiver.disposed,"restoring navigation left capture alive");
         check(!bar.first.containsKey(bar.helperToken) && !bar.second.containsKey(bar.helperToken),

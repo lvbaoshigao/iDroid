@@ -53,9 +53,10 @@ STUBS = {
         public class Toast {
             public static final int LENGTH_LONG=1,LENGTH_SHORT=0;
             public static final java.util.List<String> shown=new java.util.ArrayList<>(); private String text;
+            public static Toast current; public boolean canceled;
             public static Toast makeText(android.content.Context c,int id,int duration) { return makeText(c,c.getString(id),duration); }
             public static Toast makeText(android.content.Context c,CharSequence text,int duration) { Toast t=new Toast(); t.text=text.toString(); return t; }
-            public void show() { shown.add(text); } public void cancel() { }
+            public void show() { shown.add(text); current=this; } public void cancel() { canceled=true; }
         }""",
     "android/view/KeyEvent.java": """package android.view;
         public class KeyEvent {
@@ -225,7 +226,14 @@ public final class GestureCaptureReplay {
         f=GestureBlocker.class.getDeclaredField("helper"); f.setAccessible(true); f.set(blocker,helper); return process;
     }
     static void applied(GestureBlocker blocker) throws Exception {
-        Method m=GestureBlocker.class.getDeclaredMethod("setBlocked",boolean.class); m.setAccessible(true); m.invoke(blocker,true);
+        Field h=GestureBlocker.class.getDeclaredField("helper"); h.setAccessible(true);
+        Field s=GestureBlocker.class.getDeclaredField("requested"); s.setAccessible(true);
+        applied(blocker,h.get(blocker),s.getInt(blocker));
+    }
+    static void applied(GestureBlocker blocker,Object helper,int session) throws Exception {
+        Class<?> type=Class.forName("dev.idroid.panel.GestureBlocker$Helper");
+        Method m=GestureBlocker.class.getDeclaredMethod("applied",type,int.class);
+        m.setAccessible(true); m.invoke(blocker,helper,session);
     }
     static long time=1000;
     static void tap(GestureBlocker blocker) {
@@ -233,6 +241,29 @@ public final class GestureCaptureReplay {
         blocker.volumeKey(new KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_VOLUME_DOWN,time+70)); time+=180;
     }
     static String toast() { return Toast.shown.get(Toast.shown.size()-1); }
+    static int successfulToasts() { return Collections.frequency(Toast.shown,"6"); }
+    static void announcements() throws Exception {
+        Host host=new Host(); GestureBlocker.setEnabled(host,true);
+        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {});
+        ready(blocker); int before=successfulToasts(); blocker.focus(true);
+        check(successfulToasts()==before,"capture was announced before acknowledgment");
+        applied(blocker); check(successfulToasts()==before+1,"first successful capture was not announced");
+        Toast first=Toast.current; applied(blocker);
+        check(successfulToasts()==before+1,"duplicate acknowledgment repeated the announcement");
+        Field h=GestureBlocker.class.getDeclaredField("helper"); h.setAccessible(true); Object oldHelper=h.get(blocker);
+        Field s=GestureBlocker.class.getDeclaredField("requested"); s.setAccessible(true); int oldSession=s.getInt(blocker);
+        blocker.focus(false); check(first.canceled,"focus loss left the success toast visible");
+        applied(blocker,oldHelper,oldSession);
+        check(!blocker.isBlocked() && successfulToasts()==before+1,"stale acknowledgment revived capture");
+        ready(blocker); blocker.focus(true); applied(blocker);
+        check(blocker.isBlocked() && successfulToasts()==before+1,"automatic reconnection announced capture again");
+        blocker.stop(); blocker=new GestureBlocker(host,() -> {},e -> {}); ready(blocker); blocker.focus(true); applied(blocker);
+        check(successfulToasts()==before+1,"activity recreation announced capture again");
+        GestureBlocker.setEnabled(host,false); ready(blocker); GestureBlocker.setEnabled(host,true);
+        check(successfulToasts()==before+1,"explicit enable was announced before acknowledgment");
+        applied(blocker); check(successfulToasts()==before+2,"explicit enable was not announced");
+        blocker.stop();
+    }
     static void recovery() throws Exception {
         Host host=new Host(); GestureBlocker.setEnabled(host,true);
         GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {});
@@ -243,7 +274,9 @@ public final class GestureCaptureReplay {
         blocker=new GestureBlocker(host,() -> {},e -> {}); blocker.focus(true);
         check(!blocker.isBlocked(),"new activity silently resumed capture"); process=ready(blocker);
         tap(blocker); check(toast().equals("3:2"),"recreation lost reverse shortcut"); tap(blocker); tap(blocker);
-        check(process.commands.size()==4 && !process.destroyed,"reverse shortcut did not request capture"); applied(blocker);
+        check(process.commands.size()==4 && !process.destroyed,"reverse shortcut did not request capture");
+        int before=successfulToasts(); applied(blocker);
+        check(successfulToasts()==before+1,"reverse shortcut did not announce successful capture");
         tap(blocker); tap(blocker); tap(blocker); check(process.destroyed && !blocker.isBlocked(),"second restore failed");
         process=ready(blocker); tap(blocker); tap(blocker); tap(blocker);
         check(process.commands.size()==4 && !process.destroyed,"second reverse shortcut failed"); applied(blocker);
@@ -251,7 +284,7 @@ public final class GestureCaptureReplay {
         check(!GestureBlocker.enabled(host) && Toast.shown.size()==count,"explicit Settings off left shortcut armed"); blocker.stop();
     }
     public static void main(String[] args) throws Exception {
-        touches(); reentrantCancellation(); recovery();
+        touches(); reentrantCancellation(); announcements(); recovery();
         System.out.println("PASS: edge delivery, target ownership, cancellation and reversible recovery");
     }
 }
