@@ -26,9 +26,20 @@ public final class GestureToggleKeysTest {
         time += 200;
     }
 
+    private void sequence(boolean up, int requested, int expected) {
+        keys.configure(up ? GestureToggleKeys.UP : GestureToggleKeys.DOWN, requested);
+        for (int remaining = expected - 1; remaining >= 0; remaining--) tap(up, remaining);
+    }
+
     private void test() {
         for (boolean up : new boolean[]{true, false}) {
             int mode = up ? GestureToggleKeys.UP : GestureToggleKeys.DOWN;
+            sequence(up, Integer.MIN_VALUE, 2);
+            sequence(up, -3, 2);
+            sequence(up, 2, 2);
+            sequence(up, 10, 10);
+            sequence(up, 11, 10);
+            sequence(up, Integer.MAX_VALUE, 10);  // saved excessive counts remain recoverable
             keys.configure(mode, 1);  // saved values must obey the single-key minimum too
             tap(up, 1);
             tap(up, 0);
@@ -99,7 +110,10 @@ public final class GestureToggleKeysTest {
 
         if (GestureToggleKeys.clampCount(0, 0) != 2
                 || GestureToggleKeys.clampCount(GestureToggleKeys.UP, -3) != 2
-                || GestureToggleKeys.clampCount(GestureToggleKeys.DOWN, 1000) != 1000)
+                || GestureToggleKeys.clampCount(GestureToggleKeys.UP, 2) != 2
+                || GestureToggleKeys.clampCount(GestureToggleKeys.DOWN, 10) != 10
+                || GestureToggleKeys.clampCount(GestureToggleKeys.DOWN, 1000) != 10
+                || GestureToggleKeys.clampCount(GestureToggleKeys.UP, Integer.MAX_VALUE) != 10)
             throw new AssertionError("invalid count constraints");
     }
 

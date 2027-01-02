@@ -5,6 +5,8 @@ package dev.idroid.panel;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Insets;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcel;
@@ -12,6 +14,8 @@ import android.os.Process;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Toast;
 
 import java.io.DataInputStream;
@@ -19,6 +23,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /** Foreground-only root gesture capture, with a configurable volume-key recovery shortcut. */
@@ -38,6 +43,7 @@ final class GestureBlocker {
     private final SharedPreferences prefs;
     private final Runnable changed;
     private final Consumer<MotionEvent> touch;
+    private final BiConsumer<Integer, Long> unavailable;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final GestureToggleKeys keys = new GestureToggleKeys();
     private final SharedPreferences.OnSharedPreferenceChangeListener preferences = (p, key) -> {
@@ -52,10 +58,12 @@ final class GestureBlocker {
     private Runnable startupTimeout;
     private Toast toast;
 
-    GestureBlocker(Activity activity, Runnable changed, Consumer<MotionEvent> touch) {
+    GestureBlocker(Activity activity, Runnable changed, Consumer<MotionEvent> touch,
+            BiConsumer<Integer, Long> unavailable) {
         this.activity = activity;
         this.changed = changed;
         this.touch = touch;
+        this.unavailable = unavailable;
         prefs = prefs(activity);
         prefs.registerOnSharedPreferenceChangeListener(preferences);
         live.add(this);
@@ -102,6 +110,33 @@ final class GestureBlocker {
     }
 
     boolean isBlocked() { return blocked; }
+
+    /** Only the Activity's real DOWN can authorize a monitor copy, and only at a system edge. */
+    @SuppressWarnings("deprecation")
+    boolean windowDown(MotionEvent event) {
+        Helper h = helper;
+        if (Build.VERSION.SDK_INT < 29 || !blocked || h == null || !wanted()
+                || event.getActionMasked() != MotionEvent.ACTION_DOWN) return false;
+        View decor = activity.getWindow().getDecorView();
+        WindowInsets insets = decor.getRootWindowInsets();
+        if (insets == null || decor.getWidth() <= 0 || decor.getHeight() <= 0) return false;
+        Insets gestures = insets.getSystemGestureInsets();
+        Insets mandatory = insets.getMandatorySystemGestureInsets();
+        int[] location = new int[2];
+        decor.getLocationOnScreen(location);
+        GestureBlockProtocol.Region region = new GestureBlockProtocol.Region(
+                location[0], location[1], location[0] + decor.getWidth(), location[1] + decor.getHeight(),
+                Math.max(insets.getStableInsetLeft(), Math.max(gestures.left, mandatory.left)),
+                Math.max(insets.getStableInsetTop(), Math.max(gestures.top, mandatory.top)),
+                Math.max(insets.getStableInsetRight(), Math.max(gestures.right, mandatory.right)),
+                Math.max(insets.getStableInsetBottom(), Math.max(gestures.bottom, mandatory.bottom)));
+        if (!region.containsEdge(event.getRawX(), event.getRawY())) return false;
+        if (!h.claim(new GestureBlockProtocol.Claim(requested, event.getDeviceId(), event.getDownTime(), region))) {
+            fail(h);
+            return false;
+        }
+        return true;
+    }
 
     void volumeKey(KeyEvent e) {
         if (!focused || stopped || !enabled(activity)
@@ -229,6 +264,13 @@ final class GestureBlocker {
                 int type = in.readInt(), session = in.readInt();
                 if (type == GestureBlockProtocol.APPLIED) {
                     main.post(() -> applied(h, session));
+                } else if (type == GestureBlockProtocol.UNCAPTURED) {
+                    int deviceId = in.readInt();
+                    long downTime = in.readLong();
+                    main.post(() -> {
+                        if (helper == h && blocked && requested == session && wanted())
+                            unavailable.accept(deviceId, downTime);
+                    });
                 } else if (type == GestureBlockProtocol.MOTION) {
                     byte[] bytes = GestureBlockProtocol.readEvent(in);
                     Parcel parcel = Parcel.obtain();
@@ -313,6 +355,12 @@ final class GestureBlocker {
         synchronized boolean send(int session) {
             if (closed) return false;
             try { out.writeInt(session); out.flush(); return true; }
+            catch (IOException e) { return false; }
+        }
+
+        synchronized boolean claim(GestureBlockProtocol.Claim claim) {
+            if (closed) return false;
+            try { GestureBlockProtocol.writeClaim(out, claim); out.flush(); return true; }
             catch (IOException e) { return false; }
         }
 

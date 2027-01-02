@@ -639,7 +639,7 @@ public class MainActivity extends Activity {
                 gestureSystemBars.setBlocked(androidGesturesBlocked());
                 applyImmersiveMode();
                 panel.refreshGestureExclusion();
-            }, capturedStream::monitor);
+            }, capturedStream::monitor, capturedStream::monitorUnavailable);
         }
         if (device.iphone() && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -1038,8 +1038,11 @@ public class MainActivity extends Activity {
         // Either channel can be canceled when Android or a ROM redirects the gesture. Merge
         // their surviving copies once, bypassing DecorView's own system-gesture interception.
         if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) {
-            capturedStream.window(e);
-            return true;
+            boolean monitorExpected = gestureBlocker.windowDown(e);
+            if (androidGesturesBlocked()) {
+                capturedStream.window(e, monitorExpected);
+                return true;
+            }
         }
         return dispatchGuestTouch(e);
     }

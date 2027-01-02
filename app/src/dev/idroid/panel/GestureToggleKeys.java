@@ -7,7 +7,7 @@ final class GestureToggleKeys {
     // Keep the saved single-key values; the removed two-button mode (0) becomes Volume Down.
     static final int UP = 1, DOWN = 2;
     static final int SHORT_PRESS_MS = 300, GAP_MS = 600;
-    static final int DEFAULT_COUNT = 3;
+    static final int DEFAULT_COUNT = 3, MAX_COUNT = 10;
 
     private int mode = DOWN, target = DEFAULT_COUNT, count;
     private boolean upHeld, downHeld, candidate, invalid;
@@ -18,7 +18,7 @@ final class GestureToggleKeys {
     static int minimum(int mode) { return 2; }
 
     static int clampCount(int mode, int count) {
-        return Math.max(minimum(mode), count);
+        return Math.max(minimum(mode), Math.min(MAX_COUNT, count));
     }
 
     void configure(int mode, int target) {

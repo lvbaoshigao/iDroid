@@ -27,9 +27,29 @@ STUBS = {
     "android/content/pm/ApplicationInfo.java": "package android.content.pm; public class ApplicationInfo { public String sourceDir=\"test.apk\"; }",
     "android/app/Activity.java": """package android.app;
         public abstract class Activity extends android.content.Context {
+            public final android.view.Window window=new android.view.Window();
+            public android.view.Window getWindow() { return window; }
             public android.content.pm.ApplicationInfo getApplicationInfo() { return new android.content.pm.ApplicationInfo(); }
         }""",
+    "android/graphics/Insets.java": """package android.graphics; public class Insets {
+        public final int left,top,right,bottom;
+        public Insets(int left,int top,int right,int bottom) {
+            this.left=left; this.top=top; this.right=right; this.bottom=bottom;
+        }
+    }""",
+    "android/view/Window.java": """package android.view; public class Window {
+        public final View decor=new View(); public View getDecorView() { return decor; }
+    }""",
+    "android/view/WindowInsets.java": """package android.view; public class WindowInsets {
+        public android.graphics.Insets gestures=new android.graphics.Insets(20,0,20,60);
+        public android.graphics.Insets mandatory=new android.graphics.Insets(0,0,0,70);
+        public android.graphics.Insets getSystemGestureInsets() { return gestures; }
+        public android.graphics.Insets getMandatorySystemGestureInsets() { return mandatory; }
+        public int getStableInsetLeft() { return 0; } public int getStableInsetTop() { return 80; }
+        public int getStableInsetRight() { return 0; } public int getStableInsetBottom() { return 0; }
+    }""",
     "android/os/Looper.java": "package android.os; public class Looper { public static Looper getMainLooper() { return new Looper(); } }",
+    "android/os/Build.java": "package android.os; public class Build { public static class VERSION { public static int SDK_INT=29; } }",
     "android/os/Handler.java": """package android.os;
         public class Handler {
             private final java.util.List<Runnable> queue=new java.util.ArrayList<>();
@@ -78,13 +98,18 @@ STUBS = {
             }
             public void offsetLocation(float dx,float dy) { x+=dx; y+=dy; historyY+=dy; }
             public void setAction(int action) { this.action=action; } public int getActionMasked() { return action & 255; }
+            public float getRawX() { return x; } public float getRawY() { return y; }
+            public int getDeviceId() { return 3; } public long getDownTime() { return time; }
             public void recycle() { if(recycled) throw new AssertionError("double recycle"); recycled=true; }
             public static final Creator CREATOR=new Creator();
             public static class Creator { public MotionEvent createFromParcel(android.os.Parcel p) { throw new AssertionError("not used"); } }
         }""",
     "android/view/View.java": """package android.view;
         public class View {
-            public int left,top;
+            public int left,top,width=1000,height=2000;
+            public WindowInsets insets=new WindowInsets();
+            public WindowInsets getRootWindowInsets() { return insets; }
+            public int getWidth() { return width; } public int getHeight() { return height; }
             public void getLocationOnScreen(int[] location) { location[0]=left; location[1]=top; }
             public boolean dispatchTouchEvent(MotionEvent event) { return false; }
         }""",
@@ -242,9 +267,52 @@ public final class GestureCaptureReplay {
     }
     static String toast() { return Toast.shown.get(Toast.shown.size()-1); }
     static int successfulToasts() { return Collections.frequency(Toast.shown,"6"); }
+    static void windowOwnership() throws Exception {
+        Host host=new Host(); GestureBlocker.setEnabled(host,true);
+        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {},(device,down) -> {});
+        RootProcess process=ready(blocker); blocker.focus(true); applied(blocker);
+        int initial=process.commands.size();
+        check(!blocker.windowDown(event(MotionEvent.ACTION_DOWN,1000,100)),
+                "ordinary window input authorized monitor capture");
+        check(!blocker.windowDown(event(MotionEvent.ACTION_MOVE,1999,101)),
+                "MOVE authorized another gesture");
+        check(process.commands.size()==initial,"non-edge or non-DOWN wrote a capture command");
+
+        View decor=host.window.decor; decor.left=10; decor.top=20;
+        float[][] points={{10,1000},{1009,1000},{510,20},{510,2019}};
+        for(int i=0;i<points.length;i++) {
+            MotionEvent down=new MotionEvent(MotionEvent.ACTION_DOWN,points[i][0],points[i][1],200+i);
+            check(blocker.windowDown(down),"window-owned system edge was not authorized");
+        }
+        DataInputStream commands=new DataInputStream(new ByteArrayInputStream(process.commands.toByteArray()));
+        int session=commands.readInt();
+        for(int i=0;i<points.length;i++) {
+            check(commands.readInt()==GestureBlockProtocol.CLAIM,"missing ownership command");
+            GestureBlockProtocol.Claim claim=GestureBlockProtocol.readClaim(commands);
+            check(claim.session==session && claim.deviceId==3 && claim.downTime==200+i,
+                    "ownership command lost gesture identity");
+            check(claim.region.containsEdge(points[i][0],points[i][1])
+                    && !claim.region.containsEdge(510,1000),"capture region includes ordinary input");
+        }
+        check(commands.available()==0,"ownership command framing changed");
+        initial=process.commands.size();
+        check(!blocker.windowDown(new MotionEvent(MotionEvent.ACTION_DOWN,510,2020,300)),
+                "touch outside the window was authorized");
+        decor.insets=null;
+        check(!blocker.windowDown(event(MotionEvent.ACTION_DOWN,2019,301)),
+                "unknown system edges were guessed");
+        decor.insets=new WindowInsets(); decor.width=0;
+        check(!blocker.windowDown(event(MotionEvent.ACTION_DOWN,2019,302)),
+                "unlaid-out window authorized capture");
+        check(process.commands.size()==initial,"uncertain ownership wrote a capture command");
+        blocker.focus(false);
+        check(!blocker.windowDown(event(MotionEvent.ACTION_DOWN,2019,303)),
+                "unfocused activity authorized capture");
+        blocker.stop();
+    }
     static void announcements() throws Exception {
         Host host=new Host(); GestureBlocker.setEnabled(host,true);
-        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {});
+        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {},(device,down) -> {});
         ready(blocker); int before=successfulToasts(); blocker.focus(true);
         check(successfulToasts()==before,"capture was announced before acknowledgment");
         applied(blocker); check(successfulToasts()==before+1,"first successful capture was not announced");
@@ -257,7 +325,7 @@ public final class GestureCaptureReplay {
         check(!blocker.isBlocked() && successfulToasts()==before+1,"stale acknowledgment revived capture");
         ready(blocker); blocker.focus(true); applied(blocker);
         check(blocker.isBlocked() && successfulToasts()==before+1,"automatic reconnection announced capture again");
-        blocker.stop(); blocker=new GestureBlocker(host,() -> {},e -> {}); ready(blocker); blocker.focus(true); applied(blocker);
+        blocker.stop(); blocker=new GestureBlocker(host,() -> {},e -> {},(device,down) -> {}); ready(blocker); blocker.focus(true); applied(blocker);
         check(successfulToasts()==before+1,"activity recreation announced capture again");
         GestureBlocker.setEnabled(host,false); ready(blocker); GestureBlocker.setEnabled(host,true);
         check(successfulToasts()==before+1,"explicit enable was announced before acknowledgment");
@@ -266,12 +334,12 @@ public final class GestureCaptureReplay {
     }
     static void recovery() throws Exception {
         Host host=new Host(); GestureBlocker.setEnabled(host,true);
-        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {});
+        GestureBlocker blocker=new GestureBlocker(host,() -> {},e -> {},(device,down) -> {});
         RootProcess process=ready(blocker); blocker.focus(true); applied(blocker);
         tap(blocker); check(toast().equals("2:2"),"restore progress missing"); tap(blocker); tap(blocker);
         check(process.destroyed && !blocker.isBlocked(),"restore failed");
         check(GestureBlocker.enabled(host),"temporary restore removed Settings opt-in"); blocker.stop();
-        blocker=new GestureBlocker(host,() -> {},e -> {}); blocker.focus(true);
+        blocker=new GestureBlocker(host,() -> {},e -> {},(device,down) -> {}); blocker.focus(true);
         check(!blocker.isBlocked(),"new activity silently resumed capture"); process=ready(blocker);
         tap(blocker); check(toast().equals("3:2"),"recreation lost reverse shortcut"); tap(blocker); tap(blocker);
         check(process.commands.size()==4 && !process.destroyed,"reverse shortcut did not request capture");
@@ -284,7 +352,7 @@ public final class GestureCaptureReplay {
         check(!GestureBlocker.enabled(host) && Toast.shown.size()==count,"explicit Settings off left shortcut armed"); blocker.stop();
     }
     public static void main(String[] args) throws Exception {
-        touches(); reentrantCancellation(); announcements(); recovery();
+        touches(); reentrantCancellation(); windowOwnership(); announcements(); recovery();
         System.out.println("PASS: edge delivery, target ownership, cancellation and reversible recovery");
     }
 }

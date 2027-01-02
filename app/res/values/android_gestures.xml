@@ -8,7 +8,7 @@
     <string name="android_gestures_down">Volume down</string>
     <string name="android_gestures_count">Number of short presses</string>
     <string name="android_gestures_count_value">%1$d</string>
-    <string name="android_gestures_count_hint">Enter at least %1$d presses.</string>
+    <string name="android_gestures_count_hint">Enter %1$d–%2$d presses.</string>
     <string name="android_gestures_shortcut_detail">Tap quickly to toggle; hold to adjust volume.</string>
     <string name="android_gestures_screenshot">Screenshots: Power + Volume down; ROMs may differ.</string>
     <string name="android_gestures_root_required">Root access required.</string>

@@ -8,7 +8,7 @@
     <string name="android_gestures_down">单独短按音量－</string>
     <string name="android_gestures_count">连续短按次数</string>
     <string name="android_gestures_count_value">%1$d 次</string>
-    <string name="android_gestures_count_hint">请输入至少 %1$d 次</string>
+    <string name="android_gestures_count_hint">请输入 %1$d–%2$d 次</string>
     <string name="android_gestures_shortcut_detail">快按切换，长按仍调音量</string>
     <string name="android_gestures_screenshot">截图电源＋音量－，ROM或不同</string>
     <string name="android_gestures_root_required">需要 root 权限</string>

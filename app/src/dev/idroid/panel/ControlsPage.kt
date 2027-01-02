@@ -151,6 +151,7 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
     private fun askGestureCount() {
         if (!GestureBlocker.enabled(a)) return
         val minimum = GestureToggleKeys.minimum(GestureBlocker.shortcut(a))
+        val maximum = GestureToggleKeys.MAX_COUNT
         val field = Dialogs.field(a).apply {
             setHint(R.string.android_gestures_count)
             inputType = InputType.TYPE_CLASS_NUMBER
@@ -158,7 +159,7 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
             selectAll()
         }
         val dialog = Dialogs.builder(a).setTitle(R.string.android_gestures_count)
-            .setMessage(text(R.string.android_gestures_count_hint, minimum)).setView(field)
+            .setMessage(text(R.string.android_gestures_count_hint, minimum, maximum)).setView(field)
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, null).show()
         dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
             if (!GestureBlocker.enabled(a)) {
@@ -166,8 +167,8 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                 return@setOnClickListener
             }
             val count = field.text.toString().trim().toIntOrNull()
-            if (count == null || count < minimum) {
-                field.error = text(R.string.android_gestures_count_hint, minimum)
+            if (count == null || count !in minimum..maximum) {
+                field.error = text(R.string.android_gestures_count_hint, minimum, maximum)
                 return@setOnClickListener
             }
             panel.edit().putInt(GestureBlocker.COUNT, count).apply()

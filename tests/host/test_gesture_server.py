@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Replay capture restrictions and ROM redirects; the app merges the surviving window copy."""
+"""Replay edge ownership grants, overlay pass-through, bounded buffering and policy cleanup."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -78,13 +78,28 @@ STUBS = {
     "android/view/MotionEvent.java": """package android.view;
         public class MotionEvent extends InputEvent {
             public static final int ACTION_DOWN=0,ACTION_UP=1,ACTION_MOVE=2,ACTION_CANCEL=3,ACTION_POINTER_DOWN=5,ACTION_POINTER_UP=6;
-            public final int action,pointers,serial;
-            public MotionEvent(int source,int action,int pointers,int serial) {
+            public static int live;
+            public final int action,pointers,serial,device; public final long began; public final float x,y;
+            private boolean owned,recycled;
+            public MotionEvent(int source,int action,int pointers,int serial,int device,long began,float x,float y) {
                 super(source); this.action=action; this.pointers=pointers; this.serial=serial;
+                this.device=device; this.began=began; this.x=x; this.y=y;
             }
             public int getActionMasked() { return action & 255; }
+            public int getDeviceId() { return device; } public long getDownTime() { return began; }
+            public int getPointerCount() { return pointers; }
+            public float getRawX() { return x; } public float getRawY() { return y; }
+            public static MotionEvent obtain(MotionEvent event) {
+                MotionEvent copy=new MotionEvent(event.getSource(),event.action,event.pointers,event.serial,
+                        event.device,event.began,event.x,event.y); copy.owned=true; live++; return copy;
+            }
+            public void recycle() {
+                if(!owned || recycled) throw new AssertionError("unowned or double event recycle");
+                recycled=true; live--;
+            }
             public void writeToParcel(android.os.Parcel parcel,int flags) {
-                parcel.bytes=java.nio.ByteBuffer.allocate(16).putInt(getSource()).putInt(action).putInt(pointers).putInt(serial).array();
+                parcel.bytes=java.nio.ByteBuffer.allocate(36).putInt(getSource()).putInt(action).putInt(pointers)
+                        .putInt(serial).putInt(device).putLong(began).putFloat(x).putFloat(y).array();
             }
         }""",
     "android/view/InputChannel.java": """package android.view; public class InputChannel { public InputEventReceiver receiver; }""",
@@ -112,7 +127,9 @@ STUBS = {
                 int flags=com.android.internal.statusbar.IStatusBarService.Service.INSTANCE.flags();
                 if((flags & (android.app.StatusBarManager.DISABLE_HOME | android.app.StatusBarManager.DISABLE_RECENT))!=0) {
                     emit(events[0]);
-                    emit(new MotionEvent(events[0].getSource(),MotionEvent.ACTION_CANCEL,1,-1));
+                    MotionEvent first=events[0];
+                    emit(new MotionEvent(first.getSource(),MotionEvent.ACTION_CANCEL,1,-1,
+                            first.device,first.began,first.x,first.y));
                 } else { for(MotionEvent event:events) emit(event); }
             }
         }""",
@@ -137,40 +154,89 @@ import com.android.internal.statusbar.IStatusBarService.Service;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
-import java.util.*;
 
 public final class GestureServerReplay {
     static final int TOUCH=0x1002,STYLUS=0x4002,MOUSE=0x2002;
     static final ByteArrayOutputStream output=new ByteArrayOutputStream();
+    static final GestureBlockProtocol.Region EDGE=new GestureBlockProtocol.Region(0,0,100,200,5,10,5,10);
     static void check(boolean ok,String message) { if(!ok) throw new AssertionError(message); }
     static void session(Object helper,int session) throws Exception {
         Method method=GestureBlockServer.class.getDeclaredMethod("setSession",int.class);
         method.setAccessible(true); method.invoke(helper,session);
-        DataInputStream input=new DataInputStream(new ByteArrayInputStream(output.toByteArray()));
+        DataInputStream input=input();
         check(input.readInt()==GestureBlockProtocol.APPLIED && input.readInt()==session && input.available()==0,
                 "capture acknowledgment did not match the requested session"); output.reset();
     }
-    static List<Integer> frames(int session,MotionEvent... expected) throws Exception {
-        DataInputStream input=new DataInputStream(new ByteArrayInputStream(output.toByteArray()));
-        List<Integer> actions=new ArrayList<>();
+    static void claim(Object helper,int session,int device,long began) throws Exception {
+        Method method=GestureBlockServer.class.getDeclaredMethod("claim",GestureBlockProtocol.Claim.class);
+        method.setAccessible(true);
+        method.invoke(helper,new GestureBlockProtocol.Claim(session,device,began,EDGE));
+    }
+    static DataInputStream input() { return new DataInputStream(new ByteArrayInputStream(output.toByteArray())); }
+    static void frames(int session,MotionEvent... expected) throws Exception {
+        DataInputStream input=input();
         for(MotionEvent event:expected) {
             check(input.readInt()==GestureBlockProtocol.MOTION && input.readInt()==session,
                     "touch used the wrong session");
             byte[] parcel=GestureBlockProtocol.readEvent(input);
-            check(parcel.length==16,"event parcel was changed");
+            check(parcel.length==36,"event parcel was changed");
             ByteBuffer data=ByteBuffer.wrap(parcel);
             check(data.getInt()==event.getSource() && data.getInt()==event.action
-                    && data.getInt()==event.pointers && data.getInt()==event.serial,
-                    "touch was canceled, reordered, duplicated or lost pointer metadata");
-            actions.add(event.action);
+                    && data.getInt()==event.pointers && data.getInt()==event.serial
+                    && data.getInt()==event.device && data.getLong()==event.began
+                    && data.getFloat()==event.x && data.getFloat()==event.y,
+                    "touch was canceled, reordered, duplicated or lost metadata");
         }
         check(input.available()==0,"unexpected extra touch event");
-        check(Parcel.live==0,"event parcel leaked"); output.reset(); return actions;
+        check(Parcel.live==0,"event parcel leaked"); output.reset();
     }
-    static MotionEvent event(int source,int action,int pointers,int serial) {
-        return new MotionEvent(source,action,pointers,serial);
+    static void unavailable(int session,int device,long began) throws Exception {
+        DataInputStream input=input();
+        check(input.readInt()==GestureBlockProtocol.UNCAPTURED && input.readInt()==session
+                && input.readInt()==device && input.readLong()==began && input.available()==0,
+                "the missing monitor copy was not identified"); output.reset();
+    }
+    static MotionEvent event(int source,int action,int pointers,int serial,int device,long began,float x,float y) {
+        return new MotionEvent(source,action,pointers,serial,device,began,x,y);
+    }
+    static MotionEvent[] gesture(int source,long began,float x,float y) {
+        return new MotionEvent[]{event(source,0,1,1,1,began,x,y),event(source,2,1,2,1,began,x,y),
+                event(source,5,2,3,1,began,x,y),event(source,2,2,4,1,began,x,y),
+                event(source,6,2,5,1,began,x,y),event(source,1,1,6,1,began,x,y)};
+    }
+    static void emit(InputMonitor monitor,MotionEvent... events) { for(MotionEvent event:events) monitor.emit(event); }
+    static void policy(Service bar) {
+        int first=bar.first.get(bar.helperToken);
+        check((first&StatusBarManager.DISABLE_EXPAND)!=0,"notification expansion was left enabled");
+        check((first&StatusBarManager.DISABLE_NOTIFICATION_ALERTS)==0,"gesture capture muted Android notifications");
+        int shades=StatusBarManager.DISABLE2_QUICK_SETTINGS | StatusBarManager.DISABLE2_NOTIFICATION_SHADE;
+        check((bar.second.get(bar.helperToken)&shades)==shades,"control center restrictions were lost");
+        int navigation=StatusBarManager.DISABLE_HOME | StatusBarManager.DISABLE_RECENT;
+        check((first&navigation)==navigation,"Home/Recents can escape a delayed pilfer");
+    }
+    static void regionAndWire() throws Exception {
+        check(EDGE.containsEdge(0,50) && EDGE.containsEdge(50,199) && !EDGE.containsEdge(50,50),
+                "ordinary panel touch entered the gesture edges");
+        check(!EDGE.containsEdge(-1,50) && !EDGE.containsEdge(100,50) && !EDGE.containsEdge(Float.NaN,50)
+                && !EDGE.containsEdge(Float.POSITIVE_INFINITY,50),"invalid coordinates entered an edge");
+        check(!new GestureBlockProtocol.Region(0,0,100,200,0,0,0,0).containsEdge(0,0),
+                "unknown insets granted the entire display");
+        check(!new GestureBlockProtocol.Region(0,0,100,200,100,0,0,0).containsEdge(50,50),
+                "oversized insets granted the entire display");
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        GestureBlockProtocol.writeClaim(new DataOutputStream(bytes),new GestureBlockProtocol.Claim(7,-1,123,EDGE));
+        DataInputStream input=new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+        check(input.readInt()==GestureBlockProtocol.CLAIM,"claim command lost");
+        GestureBlockProtocol.Claim decoded=GestureBlockProtocol.readClaim(input);
+        check(decoded.session==7 && decoded.deviceId==-1 && decoded.downTime==123 && input.available()==0
+                && decoded.region.containsEdge(50,199) && !decoded.region.containsEdge(50,50),"claim payload changed");
+        try {
+            GestureBlockProtocol.readClaim(new DataInputStream(new ByteArrayInputStream(new byte[3])));
+            throw new AssertionError("truncated claim accepted");
+        } catch(EOFException expected) { }
     }
     public static void main(String[] args) throws Exception {
+        regionAndWire();
         Service bar=Service.INSTANCE; IBinder other=new Binder();
         bar.disableForUser(StatusBarManager.DISABLE_NOTIFICATION_ALERTS,other,"other.owner",10);
         PrintStream console=System.out; Object helper;
@@ -181,49 +247,183 @@ public final class GestureServerReplay {
         } finally { System.setOut(console); }
         session(helper,7);
         InputMonitor first=InputManagerGlobal.latest; InputEventReceiver receiver=first.channel.receiver;
-        check(InputManagerGlobal.display==3 && bar.helperUser==10,"wrong display or Android user");
-        check((bar.first.get(bar.helperToken)&StatusBarManager.DISABLE_EXPAND)!=0,"notification expansion was left enabled");
-        int shades=StatusBarManager.DISABLE2_QUICK_SETTINGS | StatusBarManager.DISABLE2_NOTIFICATION_SHADE;
-        check((bar.second.get(bar.helperToken)&shades)==shades,"control center restrictions were lost");
-        int navigation=StatusBarManager.DISABLE_HOME | StatusBarManager.DISABLE_RECENT;
-        check((bar.first.get(bar.helperToken)&navigation)==navigation,"Home/Recents can escape a delayed pilfer");
-        first.emit(event(TOUCH,MotionEvent.ACTION_MOVE,1,0));
-        first.emit(event(MOUSE,MotionEvent.ACTION_DOWN,1,0));
+        check(InputManagerGlobal.display==3 && bar.helperUser==10,"wrong display or Android user"); policy(bar);
+        first.emit(event(TOUCH,MotionEvent.ACTION_MOVE,1,0,1,1,50,50));
+        first.emit(event(MOUSE,MotionEvent.ACTION_DOWN,1,0,1,1,0,0));
         check(output.size()==0 && first.pilfers==0 && receiver.finished==2 && receiver.handled==0,
                 "orphaned moves or mouse input were captured");
-        MotionEvent[] bottom={event(TOUCH,0,1,1),event(TOUCH,2,1,2),event(TOUCH,5,2,3),
-                event(TOUCH,2,2,4),event(TOUCH,6,2,5),event(TOUCH,1,1,6)};
+
+        // A touchable, non-focusable overlay produces no Activity-window claim, even
+        // when it covers a system edge. A spy must neither cancel it nor click iOS.
+        emit(first,gesture(TOUCH,10,50,50));
+        emit(first,gesture(TOUCH,20,0,50));
+        check(output.size()==0 && first.pilfers==0 && receiver.handled==0,
+                "a non-focusable overlay lost its ordinary or edge touch");
+        claim(helper,7,1,10); unavailable(7,1,10);
+        check(first.pilfers==0,"a center-window claim was treated as an edge");
+
+        claim(helper,7,1,30);
+        MotionEvent[] bottom=gesture(TOUCH,30,50,199);
         first.bottomGesture(bottom);
-        frames(7,bottom[0],event(TOUCH,MotionEvent.ACTION_CANCEL,1,-1));
-        check(first.pilfers==1 && receiver.finished==4 && receiver.handled==2,"redirected stream was not finished");
-        // Other frameworks retain the monitor stream. Both paths use the same restrictions;
-        // GestureTouchStream's separate replay covers the window copy on redirected ROMs.
-        for(MotionEvent event:bottom) first.emit(event);
-        frames(7,bottom);
-        check(first.pilfers==2,"capture must request ownership once per gesture");
-        check(receiver.finished==10 && receiver.handled==8,"captured input was not finished once");
-        first.emit(event(TOUCH,MotionEvent.ACTION_MOVE,1,7));
-        frames(7);
-        MotionEvent[] canceled={event(STYLUS,0,1,8),event(STYLUS,2,1,9),event(STYLUS,3,1,10)};
-        for(MotionEvent event:canceled) first.emit(event);
-        first.emit(event(STYLUS,MotionEvent.ACTION_MOVE,1,11));
-        frames(7,canceled);
-        check(first.pilfers==3,"stylus gesture was not claimed exactly once");
+        frames(7,bottom[0],event(TOUCH,MotionEvent.ACTION_CANCEL,1,-1,1,30,50,199));
+        check(first.pilfers==1,"matching early claim did not pilfer once on DOWN");
+        claim(helper,7,1,40);
+        MotionEvent[] retained=gesture(STYLUS,40,0,50); emit(first,retained); frames(7,retained);
+        check(first.pilfers==2,"new pointers caused additional ownership requests");
+
+        MotionEvent[] late=gesture(TOUCH,50,0,50); emit(first,late); frames(7);
+        claim(helper,7,1,50); frames(7,late);
+        check(first.pilfers==2,"a completed late claim tried to steal current input");
+        MotionEvent[] active=gesture(TOUCH,60,0,50);
+        emit(first,active[0],active[1]); frames(7);
+        claim(helper,7,1,60); frames(7,active[0],active[1]);
+        check(first.pilfers==2,"a late claim pilfered outside the matching input callback");
+        MotionEvent liveMove=event(TOUCH,2,1,20,1,60,0,50);
+        first.emit(liveMove); frames(7,liveMove);
+        check(first.pilfers==3,"a late live claim did not pilfer on the next matching MOVE");
+        emit(first,active[2],active[3],active[4],active[5]);
+        frames(7,active[2],active[3],active[4],active[5]);
+        check(first.pilfers==3,"a late live claim did not pilfer once on the next matching callback");
+
+        first.emit(event(TOUCH,0,1,1,1,70,0,50));
+        first.emit(event(TOUCH,0,1,1,1,80,0,50)); unavailable(7,1,70);
+        claim(helper,7,1,70); unavailable(7,1,70);
+        check(first.pilfers==3,"a stale old claim stole the newer overlay touch");
+        claim(helper,7,1,80); frames(7,event(TOUCH,0,1,1,1,80,0,50));
+        first.emit(event(TOUCH,1,1,2,1,80,0,50)); frames(7,event(TOUCH,1,1,2,1,80,0,50));
+        claim(helper,6,1,90);
+        MotionEvent[] wrongSession=gesture(TOUCH,90,0,50); emit(first,wrongSession); frames(7);
+        check(first.pilfers==3,"old session authorized new input");
+        claim(helper,7,2,95);
+        MotionEvent[] otherDevice=gesture(TOUCH,95,0,50); emit(first,otherDevice); frames(7);
+        check(first.pilfers==3,"another device's grant authorized an overlay");
+
         session(helper,8);
-        InputMonitor second=InputManagerGlobal.latest; InputEventReceiver secondReceiver=second.channel.receiver;
+        InputMonitor second=InputManagerGlobal.latest;
         check(first.disposed && receiver.disposed && second!=first,"session replacement leaked its input channel");
-        check((bar.first.get(bar.helperToken)&navigation)==navigation,"new session lost navigation restrictions");
-        MotionEvent[] next={event(TOUCH,0,1,12),event(TOUCH,1,1,13)};
-        second.bottomGesture(next); frames(8,next[0],event(TOUCH,MotionEvent.ACTION_CANCEL,1,-1));
+        check(MotionEvent.live==0,"session replacement leaked buffered input"); policy(bar);
+        for(int i=0;i<33;i++) claim(helper,8,1,100+i);
+        unavailable(8,1,100);
+        session(helper,9);
+        InputMonitor third=InputManagerGlobal.latest;
+        third.emit(event(TOUCH,0,1,1,1,200,0,50));
+        for(int i=0;i<256;i++) third.emit(event(TOUCH,i%2==0?5:6,2,2+i,1,200,0,50));
+        unavailable(9,1,200);
+        check(third.pilfers==0 && MotionEvent.live==0,"overflow captured or leaked unowned input");
+
+        MotionEvent down=event(TOUCH,0,1,1,1,300,0,50),last=null; third.emit(down);
+        for(int i=0;i<500;i++) { last=event(TOUCH,2,1,2+i,1,300,0,50); third.emit(last); }
+        MotionEvent up=event(TOUCH,1,1,502,1,300,0,50); third.emit(up);
+        claim(helper,9,1,300); frames(9,down,last,up);
+        check(third.pilfers==0 && MotionEvent.live==0,"coalesced late input was stolen or leaked");
+
+        session(helper,10);
+        InputMonitor protectedMonitor=InputManagerGlobal.latest;
+        claim(helper,10,1,400);
+        MotionEvent protectedDown=event(TOUCH,0,1,1,1,400,0,50);
+        protectedMonitor.emit(protectedDown); frames(10,protectedDown);
+        // Neither a flood of claim-only identities nor buffered samples from another
+        // device may evict the active owned gesture and lose its eventual UP.
+        for(int i=0;i<33;i++) {
+            claim(helper,10,2,500+i);
+            if(i>=31) unavailable(10,2,500+i-31);
+        }
+        protectedMonitor.emit(event(TOUCH,0,1,1,2,600,0,50)); unavailable(10,2,502);
+        for(int i=0;i<256;i++) protectedMonitor.emit(event(TOUCH,i%2==0?5:6,2,2+i,2,600,0,50));
+        unavailable(10,2,600);
+        check(protectedMonitor.pilfers==1 && MotionEvent.live==1,"overflow discarded or claimed an owned gesture");
+        MotionEvent protectedUp=event(TOUCH,1,1,2,1,400,0,50);
+        protectedMonitor.emit(protectedUp); frames(10,protectedUp);
+        check(protectedMonitor.pilfers==1 && MotionEvent.live==0,"owned UP was lost after another device overflowed");
+
+        session(helper,11);
+        InputMonitor fullMonitor=InputManagerGlobal.latest;
+        for(int device=1;device<=32;device++) {
+            claim(helper,11,device,700+device);
+            MotionEvent owned=event(TOUCH,0,1,1,device,700+device,0,50);
+            fullMonitor.emit(owned); frames(11,owned);
+        }
+        claim(helper,11,33,800); unavailable(11,33,800);
+        fullMonitor.emit(event(TOUCH,0,1,1,33,800,0,50)); unavailable(11,33,800);
+        fullMonitor.emit(event(TOUCH,1,1,2,33,800,0,50)); frames(11);
+        check(fullMonitor.pilfers==32 && MotionEvent.live==32,"a full owned set was evicted for new input");
+        for(int device=1;device<=32;device++) {
+            MotionEvent ended=event(TOUCH,1,1,2,device,700+device,0,50);
+            fullMonitor.emit(ended); frames(11,ended);
+        }
+        check(fullMonitor.pilfers==32 && MotionEvent.live==0,"a full owned set lost terminal events or leaked input");
+
+        session(helper,12);
+        InputMonitor concurrent=InputManagerGlobal.latest;
+        concurrent.emit(event(TOUCH,0,1,1,2,900,50,50));
+        claim(helper,12,1,901);
+        MotionEvent owned=event(TOUCH,0,1,1,1,901,0,50);
+        concurrent.emit(owned); frames(12,owned);
+        check(concurrent.pilfers==0,"one authorized device stole another device's overlay touch");
+        for(int i=0;i<31;i++) claim(helper,12,3,1000+i);
+        unavailable(12,2,900);
+        MotionEvent ownedMove=event(TOUCH,2,1,2,1,901,0,51);
+        concurrent.emit(ownedMove); frames(12,ownedMove);
+        check(concurrent.pilfers==0,"evicting an unowned sample erased the live-device guard");
+        concurrent.emit(event(TOUCH,1,1,2,2,900,50,50)); frames(12);
+        concurrent.emit(ownedMove); frames(12,ownedMove);
+        check(concurrent.pilfers==1,"ending the overlay touch did not allow safe ownership");
+        MotionEvent ownedUp=event(TOUCH,1,1,3,1,901,0,51);
+        concurrent.emit(ownedUp); frames(12,ownedUp);
+
+        session(helper,13);
+        InputMonitor settled=InputManagerGlobal.latest;
+        settled.emit(event(TOUCH,0,1,1,2,950,50,50));
+        settled.emit(event(TOUCH,1,1,2,2,950,50,50));
+        claim(helper,13,3,951);
+        claim(helper,13,1,960);
+        owned=event(TOUCH,0,1,1,1,960,0,50);
+        settled.emit(owned); frames(13,owned);
+        check(settled.pilfers==1,"ended samples or claim-only identities blocked safe ownership");
+
+        session(helper,14);
+        InputMonitor mouseOverlay=InputManagerGlobal.latest;
+        mouseOverlay.emit(event(MOUSE,0,1,1,2,1000,50,50));
+        claim(helper,14,1,1001);
+        owned=event(TOUCH,0,1,1,1,1001,0,50);
+        mouseOverlay.emit(owned); frames(14,owned);
+        check(mouseOverlay.pilfers==0,"source filtering hid a mouse overlay from the ownership guard");
+        mouseOverlay.emit(event(MOUSE,1,1,2,2,1000,50,50)); frames(14);
+        ownedMove=event(TOUCH,2,1,2,1,1001,0,51);
+        mouseOverlay.emit(ownedMove); frames(14,ownedMove);
+        check(mouseOverlay.pilfers==1,"mouse release did not restore safe ownership");
+
+        session(helper,15);
+        InputMonitor tooManyDevices=InputManagerGlobal.latest;
+        for(int device=1;device<=33;device++)
+            tooManyDevices.emit(event(TOUCH,0,1,1,device,1200+device,0,50));
+        unavailable(15,1,1201);
+        claim(helper,15,33,1233);
+        frames(15,event(TOUCH,0,1,1,33,1233,0,50));
+        for(int device=1;device<=32;device++)
+            tooManyDevices.emit(event(TOUCH,1,1,2,device,1200+device,0,50));
+        frames(15);
+        ownedMove=event(TOUCH,2,1,2,33,1233,0,51);
+        tooManyDevices.emit(ownedMove); frames(15,ownedMove);
+        check(tooManyDevices.pilfers==0,"device tracking overflow granted unverifiable ownership");
+        session(helper,16);
+        InputMonitor fresh=InputManagerGlobal.latest;
+        claim(helper,16,1,1300);
+        owned=event(TOUCH,0,1,1,1,1300,0,50);
+        fresh.emit(owned); frames(16,owned);
+        check(fresh.pilfers==1,"a new session retained the old tracking-overflow guard");
+
         session(helper,0);
-        check(second.disposed && secondReceiver.disposed,"restoring navigation left capture alive");
+        check(second.disposed && third.disposed && protectedMonitor.disposed && fullMonitor.disposed
+                && concurrent.disposed && settled.disposed && mouseOverlay.disposed && tooManyDevices.disposed
+                && fresh.disposed && fresh.channel.receiver==null,"restoring navigation left capture alive");
         check(!bar.first.containsKey(bar.helperToken) && !bar.second.containsKey(bar.helperToken),
                 "restoring navigation retained this helper's restrictions");
         check(bar.first.size()==1 && bar.first.get(other)==StatusBarManager.DISABLE_NOTIFICATION_ALERTS,
                 "restoring navigation changed another owner's restrictions");
         session(helper,0);
-        check(Parcel.live==0,"session cleanup leaked event parcels");
-        System.out.println("PASS: bottom stream, pointer ownership, source filtering and restriction cleanup");
+        check(Parcel.live==0 && MotionEvent.live==0,"session cleanup leaked event parcels or samples");
+        System.out.println("PASS: edge ownership, overlay pass-through, late claims, buffering and restriction cleanup");
     }
 }
 """
