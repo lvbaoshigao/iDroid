@@ -79,7 +79,7 @@ STUBS = {
         public class MotionEvent extends InputEvent {
             public static final int ACTION_DOWN=0,ACTION_UP=1,ACTION_MOVE=2,ACTION_CANCEL=3,ACTION_POINTER_DOWN=5,ACTION_POINTER_UP=6;
             public static int live;
-            public final int action,pointers,serial,device; public final long began; public final float x,y;
+            public int action; public final int pointers,serial,device; public final long began; public final float x,y;
             private boolean owned,recycled;
             public MotionEvent(int source,int action,int pointers,int serial,int device,long began,float x,float y) {
                 super(source); this.action=action; this.pointers=pointers; this.serial=serial;
@@ -87,12 +87,18 @@ STUBS = {
             }
             public int getActionMasked() { return action & 255; }
             public int getDeviceId() { return device; } public long getDownTime() { return began; }
+            public long getEventTime() { return serial; }
             public int getPointerCount() { return pointers; }
             public float getRawX() { return x; } public float getRawY() { return y; }
+            public float getX() { return x; } public float getY() { return y; }
+            public int getHistorySize() { return 0; } public long getHistoricalEventTime(int index) { throw new IndexOutOfBoundsException(); }
+            public void offsetLocation(float dx,float dy) { }
+            public void setAction(int value) { action=value; }
             public static MotionEvent obtain(MotionEvent event) {
                 MotionEvent copy=new MotionEvent(event.getSource(),event.action,event.pointers,event.serial,
                         event.device,event.began,event.x,event.y); copy.owned=true; live++; return copy;
             }
+            public static MotionEvent obtainNoHistory(MotionEvent event) { return obtain(event); }
             public void recycle() {
                 if(!owned || recycled) throw new AssertionError("unowned or double event recycle");
                 recycled=true; live--;
@@ -413,10 +419,40 @@ public final class GestureServerReplay {
         fresh.emit(owned); frames(16,owned);
         check(fresh.pilfers==1,"a new session retained the old tracking-overflow guard");
 
+        session(helper,17);
+        InputMonitor missingDown=InputManagerGlobal.latest;
+        List<MotionEvent> guest=new ArrayList<>();
+        GestureTouchStream stream=new GestureTouchStream(event->guest.add(MotionEvent.obtain(event)));
+        claim(helper,17,1,1400);  // the window claim arrives, but this monitor misses its DOWN
+        claim(helper,17,1,1600);  // a future preclaim must survive an earlier monitor DOWN
+        stream.window(event(TOUCH,0,1,1,1,1400,0,50),true);
+        stream.window(event(TOUCH,3,1,2,1,1400,0,50),false);
+        stream.window(event(TOUCH,0,1,3,1,1500,50,50),false);
+        stream.window(event(TOUCH,1,1,4,1,1500,50,50),false);
+        check(guest.size()==1 && guest.get(0).getActionMasked()==MotionEvent.ACTION_DOWN,
+                "a missing monitor DOWN did not hold the later window click in queue order");
+        missingDown.emit(event(TOUCH,0,1,5,1,1500,50,50));
+        unavailable(17,1,1400);
+        stream.monitorUnavailable(1,1400);
+        check(guest.size()==4 && guest.get(1).getActionMasked()==MotionEvent.ACTION_CANCEL
+                && guest.get(2).getActionMasked()==MotionEvent.ACTION_DOWN
+                && guest.get(3).getActionMasked()==MotionEvent.ACTION_UP
+                && guest.get(2).getDownTime()==1500 && guest.get(3).getDownTime()==1500,
+                "the old claim did not release the queued ordinary window click");
+        missingDown.emit(event(TOUCH,1,1,6,1,1500,50,50));
+        MotionEvent futureDown=event(TOUCH,0,1,7,1,1600,0,50);
+        MotionEvent futureUp=event(TOUCH,1,1,8,1,1600,0,50);
+        missingDown.emit(futureDown); frames(17,futureDown);
+        missingDown.emit(futureUp); frames(17,futureUp);
+        check(missingDown.pilfers==1,"the earlier monitor DOWN discarded a future window claim");
+        stream.cancel();
+        for(MotionEvent sample:guest) sample.recycle();
+
         session(helper,0);
         check(second.disposed && third.disposed && protectedMonitor.disposed && fullMonitor.disposed
                 && concurrent.disposed && settled.disposed && mouseOverlay.disposed && tooManyDevices.disposed
-                && fresh.disposed && fresh.channel.receiver==null,"restoring navigation left capture alive");
+                && fresh.disposed && missingDown.disposed && fresh.channel.receiver==null
+                && missingDown.channel.receiver==null,"restoring navigation left capture alive");
         check(!bar.first.containsKey(bar.helperToken) && !bar.second.containsKey(bar.helperToken),
                 "restoring navigation retained this helper's restrictions");
         check(bar.first.size()==1 && bar.first.get(other)==StatusBarManager.DISABLE_NOTIFICATION_ALERTS,
@@ -440,7 +476,7 @@ class GestureServerTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("// SPDX-License-Identifier: GPL-3.0-or-later\n" + source, encoding="utf-8")
                 sources.append(str(path))
-            for name in ("GestureBlockServer", "GestureBlockProtocol"):
+            for name in ("GestureBlockServer", "GestureBlockProtocol", "GestureTouchStream"):
                 sources.append(str(ROOT / "app/src/dev/idroid/panel" / (name + ".java")))
             subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", str(root), *sources],
                            check=True, timeout=30)

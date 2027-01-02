@@ -8,6 +8,20 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MAIN_SOURCE = (ROOT / "app/src/dev/idroid/panel/MainActivity.java").read_text(encoding="utf-8")
+
+
+def java_method(signature: str) -> str:
+    start = MAIN_SOURCE.index(signature)
+    opening = MAIN_SOURCE.index("{", start)
+    depth = 0
+    for index in range(opening, len(MAIN_SOURCE)):
+        depth += {"{": 1, "}": -1}.get(MAIN_SOURCE[index], 0)
+        if depth == 0:
+            return MAIN_SOURCE[start:index + 1]
+    raise AssertionError(signature)
+
+
 STUBS = {
     "android/content/SharedPreferences.java": """package android.content;
         public interface SharedPreferences {
@@ -374,6 +388,84 @@ class GestureCaptureTest(unittest.TestCase):
                 sources.append(str(ROOT / "app/src/dev/idroid/panel" / (name + ".java")))
             subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", str(root), *sources], check=True, timeout=30)
             subprocess.run(["java", "-cp", str(root), "dev.idroid.panel.GestureCaptureReplay"], check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK")
+    def test_window_capture_records_real_user_interaction_once(self):
+        dispatch = java_method("public boolean dispatchTouchEvent(MotionEvent e)")
+        interaction = java_method("public void onUserInteraction()")
+        harness = r"""package dev.idroid.panel;
+import android.view.MotionEvent;
+
+class ActivityBase {
+    int inheritedInteractions;
+    public void onUserInteraction() { inheritedInteractions++; }
+}
+final class GestureBlocker {
+    int claims;
+    boolean windowDown(MotionEvent event) { claims++; return event.edge; }
+}
+final class GestureTouchStream {
+    int windows,monitors;
+    boolean lastMonitorExpected;
+    void window(MotionEvent event,boolean monitorExpected) { windows++; lastMonitorExpected=monitorExpected; }
+    void monitor(MotionEvent event) { monitors++; }
+}
+final class GestureBlockProtocol {
+    static boolean capturesSource(int source) { return source==MotionEvent.SOURCE_TOUCHSCREEN; }
+}
+public final class GestureInteractionReplay extends ActivityBase {
+    final GestureBlocker gestureBlocker=new GestureBlocker();
+    final GestureTouchStream capturedStream=new GestureTouchStream();
+    final Bluetooth bluetooth=new Bluetooth();
+    static final class Bluetooth { int inputs; void input() { inputs++; } }
+    boolean androidGesturesBlocked() { return true; }
+    boolean dispatchGuestTouch(MotionEvent event) { throw new AssertionError("capture did not consume the window event"); }
+METHODS
+    static void check(boolean ok,String message) { if(!ok) throw new AssertionError(message); }
+    public static void main(String[] args) {
+        GestureInteractionReplay activity=new GestureInteractionReplay();
+        MotionEvent down=new MotionEvent(MotionEvent.ACTION_DOWN,true);
+        check(activity.dispatchTouchEvent(down),"captured DOWN was not consumed");
+        check(activity.bluetooth.inputs==1 && activity.inheritedInteractions==1,
+                "the real captured DOWN did not notify Activity interaction exactly once");
+        activity.capturedStream.monitor(down);
+        check(activity.bluetooth.inputs==1,"the monitor copy repeated the interaction callback");
+        activity.dispatchTouchEvent(new MotionEvent(MotionEvent.ACTION_MOVE));
+        activity.dispatchTouchEvent(new MotionEvent(MotionEvent.ACTION_UP));
+        check(activity.bluetooth.inputs==1,"a non-DOWN capture repeated the interaction callback");
+        activity.dispatchTouchEvent(new MotionEvent(MotionEvent.ACTION_DOWN));
+        check(activity.bluetooth.inputs==2 && activity.inheritedInteractions==2,
+                "a later ordinary touch did not refresh the interaction record");
+        check(activity.gestureBlocker.claims==4 && activity.capturedStream.windows==4
+                && activity.capturedStream.monitors==1 && !activity.capturedStream.lastMonitorExpected,
+                "captured events did not stay on the real Activity window path");
+    }
+}
+"""
+        harness = harness.replace("METHODS", dispatch + "\n" + interaction)
+        motion_event = """package android.view;
+            public final class MotionEvent {
+                public static final int ACTION_DOWN=0,ACTION_UP=1,ACTION_MOVE=2,SOURCE_TOUCHSCREEN=0x1002;
+                private final int action; public final boolean edge;
+                public MotionEvent(int action) { this(action,false); }
+                public MotionEvent(int action,boolean edge) { this.action=action; this.edge=edge; }
+                public int getActionMasked() { return action; }
+                public int getSource() { return SOURCE_TOUCHSCREEN; }
+            }"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            paths = [("android/view/MotionEvent.java", motion_event),
+                     ("dev/idroid/panel/GestureInteractionReplay.java", harness)]
+            sources = []
+            for name, source in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("// SPDX-License-Identifier: GPL-3.0-or-later\n" + source, encoding="utf-8")
+                sources.append(str(path))
+            subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", str(root), *sources],
+                           check=True, timeout=30)
+            subprocess.run(["java", "-cp", str(root), "dev.idroid.panel.GestureInteractionReplay"],
+                           check=True, timeout=10)
 
 
 if __name__ == "__main__":

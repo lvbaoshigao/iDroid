@@ -1040,6 +1040,7 @@ public class MainActivity extends Activity {
         if (androidGesturesBlocked() && GestureBlockProtocol.capturesSource(e.getSource())) {
             boolean monitorExpected = gestureBlocker.windowDown(e);
             if (androidGesturesBlocked()) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) onUserInteraction();
                 capturedStream.window(e, monitorExpected);
                 return true;
             }

@@ -228,7 +228,8 @@ public final class GestureBlockServer {
             if (action == MotionEvent.ACTION_DOWN) {
                 // A channel's next DOWN proves it cannot complete its older live gesture.
                 for (PendingGesture old : pending.toArray(new PendingGesture[0])) {
-                    if (old != gesture && old.deviceId == device && old.down != null && !old.ended)
+                    if (old != gesture && old.deviceId == device && old.downTime < began
+                            && (old.down == null || !old.ended))
                         discard(old, true);
                 }
                 Long seen = latest.get(device);
