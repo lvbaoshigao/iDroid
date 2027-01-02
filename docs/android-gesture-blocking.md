@@ -59,6 +59,14 @@ application. A separate, explicitly opted-in UID-0 process uses these Google int
   [IStatusBarService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/com/android/internal/statusbar/IStatusBarService.aidl)
   and [StatusBarManagerService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/statusbar/StatusBarManagerService.java)
   define per-user disable flags and the Binder token that owns them.
+  Home and Recents stay enabled in system policy: their touch gestures are blocked by
+  the input monitor. On the inspected HyperOS device, disabling Home/Recents made the
+  launcher redirect a bottom-edge DOWN to the activity and cancel ordinary gesture
+  monitors before the helper could claim the stream. The helper received DOWN/CANCEL
+  while the activity retained the touch; the app intentionally discards that duplicate
+  window stream during capture. The helper leaves those policy flags clear and uses touch
+  ownership without changing coordinates or sending two input streams to iOS. Notification
+  shade and Quick Settings restrictions remain owned by the helper's Binder token.
 
 Input API signatures are compiled from app/hidden-api/android/view; Android supplies their
 implementations. No AOSP implementation code is bundled.
@@ -109,6 +117,11 @@ short Chinese setting descriptions.
 test_gesture_capture.py replays a bottom-edge DOWN outside the content, guest rim recognition,
 pointer metadata and history, button ownership, cancellation and repeated recovery toggles
 across activity recreation against the production dispatcher and capture controller.
+test_gesture_server.py exercises the production helper with a simulated launcher that
+redirects bottom-edge input when Home or Recents are disabled, along with pointer capture,
+status-bar restrictions and session cleanup. This fixture cannot establish ROM compatibility.
+Device logs establish the failure path; successful capture with these policy flags clear
+still requires device verification with a new APK using the checks below.
 
 On each supported rooted device, also check:
 

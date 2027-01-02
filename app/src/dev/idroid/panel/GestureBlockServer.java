@@ -57,7 +57,10 @@ public final class GestureBlockServer {
         Class<?> api = Class.forName("com.android.internal.statusbar.IStatusBarService");
         disable = api.getMethod("disableForUser", int.class, IBinder.class, String.class, int.class);
         disable2 = api.getMethod("disable2ForUser", int.class, IBinder.class, String.class, int.class);
-        flags = flags("DISABLE_EXPAND", "DISABLE_HOME", "DISABLE_RECENT", "DISABLE_BACK", "DISABLE_SEARCH",
+        // Home/Recents are blocked by pilfering the touch stream. Disabling them in system
+        // policy makes some launchers redirect bottom-edge input to the app and cancel the
+        // monitor before it can claim the gesture, leaving the guest with only DOWN/CANCEL.
+        flags = flags("DISABLE_EXPAND", "DISABLE_BACK", "DISABLE_SEARCH",
                 "DISABLE_NOTIFICATION_ICONS", "DISABLE_NOTIFICATION_ALERTS", "DISABLE_SYSTEM_INFO", "DISABLE_CLOCK");
         flags2 = flags("DISABLE2_QUICK_SETTINGS", "DISABLE2_NOTIFICATION_SHADE", "DISABLE2_SYSTEM_ICONS");
     }
