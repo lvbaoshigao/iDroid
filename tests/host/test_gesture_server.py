@@ -334,7 +334,7 @@ public final class GestureServerReplay {
         // device may evict the active owned gesture and lose its eventual UP.
         for(int i=0;i<33;i++) {
             claim(helper,10,2,500+i);
-            if(i>=31) unavailable(10,2,500+i-31);
+            if(i>=32) unavailable(10,2,500+i-32);
         }
         protectedMonitor.emit(event(TOUCH,0,1,1,2,600,0,50)); unavailable(10,2,502);
         for(int i=0;i<256;i++) protectedMonitor.emit(event(TOUCH,i%2==0?5:6,2,2+i,2,600,0,50));
